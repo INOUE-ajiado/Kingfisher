@@ -26,7 +26,7 @@ import {
  * この関数群の意味が無くなる。
  */
 
-setGlobalOptions({ region: 'asia-northeast1', maxInstances: 10 });
+setGlobalOptions({ region: 'asia-northeast1', maxInstances: 50 });
 
 /** 社外の視聴者が名前と合言葉で入室する (ログイン不要) */
 export const joinRushShare = onCall(async (request) => {

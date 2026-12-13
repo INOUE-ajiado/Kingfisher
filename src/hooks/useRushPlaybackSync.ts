@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { subscribeRushPlayback, writeRushPlaybackInDB } from '../engine/rushService';
+import { serverNow } from '../engine/rushRealtime';
 import {
   commandSeek,
   commandStep,
   commandToggle,
+  computePlaybackCorrection,
   createThrottledWriter,
   expectedPosition,
   PlaybackState,
-  shouldResync,
   ThrottledWriter,
 } from '../engine/rushPlaybackSync';
 
@@ -23,6 +24,8 @@ export interface RushPlaybackControls {
 export interface RushSharedPlayback {
   state: PlaybackState | null;
   needsGesture: boolean;
+  /** 読み込み待ち (バッファ不足) かどうか */
+  isBuffering: boolean;
   unlock: () => void;
   error: string | null;
   controls: RushPlaybackControls;
@@ -33,6 +36,10 @@ export interface RushSharedPlayback {
  *
  * 見ている人は全員 (社外の視聴者・社内の一般画面・オペレーター自身) この状態に追従する。
  * canControl が true の人 (オペレーター) だけが controls で状態を書き換えられる。
+ *
+ * - バッファ不足 (readyState < 3) 中の強制シークを抑止し、フリーズループを防ぐ
+ * - 0.15〜1.2 秒のズレはシークではなく playbackRate 微調整で滑らかに吸収する
+ * - サーバー基準時刻 (serverNow) を使うことで途中参加でも現在位置へ揃う
  *
  * ⚠️ オペレーターも追従側に含めること。自分の <video> を直接動かして済ませると、
  * オペレーターが 2 人いたときに別々のところを再生してしまう。
@@ -48,18 +55,21 @@ export function useRushSharedPlayback(params: {
   const { videoRef, videoUrl, playbackId, fps, canControl } = params;
   const [state, setState] = useState<PlaybackState | null>(null);
   const [needsGesture, setNeedsGesture] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const latestRef = useRef<{ state: PlaybackState; receivedAt: number } | null>(null);
+
+  const clientIdRef = useRef(`pb_${Math.random().toString(36).slice(2, 10)}`);
+  const latestRef = useRef<{ state: PlaybackState; referenceAt: number } | null>(null);
   const writerRef = useRef<ThrottledWriter | null>(null);
+  const lastSeekAtRef = useRef<number>(0);
 
   /**
    * 書き込みは間引く。手元への反映は間引かないので、操作の手応えは変わらない。
-   * ⚠️ ドラッグ中のシークをそのまま書くと、毎秒数十回の書き込みになって同期が壊れる。
    */
   useEffect(() => {
     if (!playbackId) return;
     const writer = createThrottledWriter((next) => {
-      void writeRushPlaybackInDB(playbackId, next).catch((err) => {
+      void writeRushPlaybackInDB(playbackId, next, clientIdRef.current).catch((err) => {
         console.error('Failed to write rush playback:', err);
         setError('再生状態を配れませんでした。通信状態と権限を確認してください。');
       });
@@ -73,34 +83,60 @@ export function useRushSharedPlayback(params: {
   }, [playbackId]);
 
   /** 手元の <video> を、いるべき位置・再生状態へ合わせる */
-  const apply = useCallback(() => {
-    const video = videoRef.current;
-    const latest = latestRef.current;
-    if (!video || !latest || video.readyState < 1) return;
+  const apply = useCallback(
+    (forceSeek = false) => {
+      const video = videoRef.current;
+      const latest = latestRef.current;
+      if (!video || !latest || video.readyState < 1) return;
 
-    const expected = expectedPosition(latest.state, latest.receivedAt, Date.now(), video.duration);
-    if (shouldResync(video.currentTime, expected, latest.state.playing, fps)) {
-      video.currentTime = expected;
-    }
-    if (latest.state.playing && video.paused && !(video.duration > 0 && expected >= video.duration)) {
-      video.play().then(
-        () => setNeedsGesture(false),
-        (err: DOMException) => {
-          if (err?.name === 'NotAllowedError') setNeedsGesture(true);
-        }
-      );
-    } else if (!latest.state.playing && !video.paused) {
-      video.pause();
-    }
-  }, [videoRef, fps]);
+      const now = serverNow();
+      const expected = expectedPosition(latest.state, latest.referenceAt, now, video.duration);
+      const correction = computePlaybackCorrection({
+        actual: video.currentTime,
+        expected,
+        playing: latest.state.playing,
+        fps,
+        readyState: video.readyState,
+        seeking: video.seeking,
+        now,
+        lastSeekAt: lastSeekAtRef.current,
+        forceSeek,
+      });
+
+      setIsBuffering(correction.buffering);
+
+      if (correction.seekTo !== null) {
+        video.currentTime = correction.seekTo;
+        lastSeekAtRef.current = now;
+      }
+
+      if (Math.abs(video.playbackRate - correction.playbackRate) > 0.005) {
+        video.playbackRate = correction.playbackRate;
+      }
+
+      if (latest.state.playing && video.paused && !(video.duration > 0 && expected >= video.duration)) {
+        video.play().then(
+          () => setNeedsGesture(false),
+          (err: DOMException) => {
+            if (err?.name === 'NotAllowedError') setNeedsGesture(true);
+          }
+        );
+      } else if (!latest.state.playing && !video.paused) {
+        video.pause();
+      }
+    },
+    [videoRef, fps]
+  );
 
   /** 手元に先に反映してから書く (押した感じを待たせない)。書けたら全員へ届く */
   const publish = useCallback(
     (next: PlaybackState) => {
-      latestRef.current = { state: next, receivedAt: Date.now() };
-      setState(next);
-      apply();
-      writerRef.current?.push(next);
+      const now = serverNow();
+      const stamped: PlaybackState = { ...next, updatedAt: now };
+      latestRef.current = { state: stamped, referenceAt: now };
+      setState(stamped);
+      apply(true);
+      writerRef.current?.push(stamped);
     },
     [apply]
   );
@@ -110,26 +146,58 @@ export function useRushSharedPlayback(params: {
     setError(null);
     return subscribeRushPlayback(
       playbackId,
-      (next, receivedAt) => {
-        latestRef.current = { state: next, receivedAt };
+      (next, referenceAt) => {
+        latestRef.current = { state: next, referenceAt };
         setState(next);
-        apply();
+        apply(true);
       },
-      () => setError('再生状態を受け取れません。通信状態を確認してください。')
+      () => setError('再生状態を受け取れません。通信状態を確認してください。'),
+      clientIdRef.current
     );
   }, [playbackId, apply]);
 
-  // 通信の揺れや読み込みの遅れで外れた分を、1 秒おきに直す
+  // 通信の揺れや読み込みの遅れで外れた分を、1 秒おきに滑らかに直す
   useEffect(() => {
     if (!playbackId) return;
-    const timer = setInterval(apply, 1000);
+    const timer = setInterval(() => apply(false), 1000);
     const video = videoRef.current;
-    video?.addEventListener('loadedmetadata', apply);
+    const onLoaded = () => apply(true);
+    const onWaiting = () => setIsBuffering(true);
+    const onPlaying = () => setIsBuffering(false);
+    const onCanPlay = () => {
+      setIsBuffering(false);
+      apply(false);
+    };
+    // 動画が終端に達したらオペレーター側が playing: false を確定させ、次の Space / 再生 1 回で頭から再生できるようにする
+    const onEnded = () => {
+      setIsBuffering(false);
+      if (canControl && latestRef.current?.state.playing) {
+        const endPos =
+          video && Number.isFinite(video.duration) && video.duration > 0
+            ? video.duration
+            : latestRef.current.state.position;
+        publish({ playing: false, position: endPos });
+      }
+    };
+
+    video?.addEventListener('loadedmetadata', onLoaded);
+    video?.addEventListener('waiting', onWaiting);
+    video?.addEventListener('stalled', onWaiting);
+    video?.addEventListener('playing', onPlaying);
+    video?.addEventListener('canplay', onCanPlay);
+    video?.addEventListener('ended', onEnded);
+
     return () => {
       clearInterval(timer);
-      video?.removeEventListener('loadedmetadata', apply);
+      video?.removeEventListener('loadedmetadata', onLoaded);
+      video?.removeEventListener('waiting', onWaiting);
+      video?.removeEventListener('stalled', onWaiting);
+      video?.removeEventListener('playing', onPlaying);
+      video?.removeEventListener('canplay', onCanPlay);
+      video?.removeEventListener('ended', onEnded);
+      if (video && video.playbackRate !== 1) video.playbackRate = 1;
     };
-  }, [playbackId, apply, videoRef, videoUrl]);
+  }, [playbackId, apply, videoRef, videoUrl, canControl, publish]);
 
   const currentFor = useCallback(
     (): { state: PlaybackState; position: number; duration: number } => {
@@ -167,7 +235,6 @@ export function useRushSharedPlayback(params: {
       },
       [canControl, currentFor, publish, fps]
     ),
-
   };
 
   const unlock = useCallback(() => {
@@ -177,11 +244,11 @@ export function useRushSharedPlayback(params: {
     video.play().then(
       () => {
         setNeedsGesture(false);
-        apply();
+        apply(true);
       },
       () => setNeedsGesture(true)
     );
   }, [videoRef, apply]);
 
-  return { state, needsGesture, unlock, error, controls };
+  return { state, needsGesture, isBuffering, unlock, error, controls };
 }

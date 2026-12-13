@@ -1,5 +1,5 @@
 import { getStorage } from 'firebase-admin/storage';
-import { db, SHARE_SECRETS } from './lib';
+import { db, SHARE_ATTEMPTS, SHARE_SECRETS, SHARES } from './lib';
 import { decideSweep } from './sweepRules';
 
 /**
@@ -11,7 +11,7 @@ import { decideSweep } from './sweepRules';
  * ⚠️ 参照を数え落とさないこと。消してはいけない動画を消すと、試写そのものができなくなる。
  * 参照は 2 か所にある:
  *   rushRooms/{ルームID}/access/{鍵}   … 社内から見るときの在りか
- *   rushShareSecrets/{共有ID}          … 社外へ配ったときの在りか
+ *   rushShareSecrets/{共有ID}          … 社外へ配ったときの在りか (有効な rushShares に紐づくもののみ)
  * ⚠️ 上げた直後のものを消さないこと。ルームを作っている最中はまだ参照が無い。
  */
 
@@ -27,8 +27,8 @@ export interface SweepResult {
   消した合計MB: number;
 }
 
-/** 今どこかから参照されている動画のパス */
-export async function collectReferencedVideoPaths(): Promise<Set<string>> {
+/** 今どこかから参照されている動画のパス (終了・期限切れの共有シークレットは除外) */
+export async function collectReferencedVideoPaths(now: number = Date.now()): Promise<Set<string>> {
   const referenced = new Set<string>();
 
   const roomAccess = await db.collectionGroup('access').get();
@@ -37,11 +37,36 @@ export async function collectReferencedVideoPaths(): Promise<Set<string>> {
     if (typeof path === 'string' && path) referenced.add(path);
   });
 
-  const secrets = await db.collection(SHARE_SECRETS).get();
-  secrets.forEach((doc) => {
-    const path = doc.data()?.videoPath;
-    if (typeof path === 'string' && path) referenced.add(path);
+  // 有効な外部共有 ID のみを集め、すでに停止・期限切れ・削除済みの共有シークレットは参照扱いにしない
+  const openShareIds = new Set<string>();
+  const existingShareIds = new Set<string>();
+  const sharesSnap = await db.collection(SHARES).get();
+  sharesSnap.forEach((doc) => {
+    existingShareIds.add(doc.id);
+    const d = doc.data();
+    if (!d?.revoked && typeof d?.expiresAt === 'number' && now < d.expiresAt) {
+      openShareIds.add(doc.id);
+    }
   });
+
+  const secrets = await db.collection(SHARE_SECRETS).get();
+  for (const doc of secrets.docs) {
+    if (openShareIds.has(doc.id)) {
+      const path = doc.data()?.videoPath;
+      if (typeof path === 'string' && path) referenced.add(path);
+    } else if (!existingShareIds.has(doc.id)) {
+      // 親の rushShares が既に消えている孤児シークレットを片づける
+      await doc.ref.delete().catch(() => undefined);
+    }
+  }
+
+  // 親の rushShares が既に消えている試行履歴 (rushShareAttempts) も片づける
+  const attempts = await db.collection(SHARE_ATTEMPTS).get();
+  for (const doc of attempts.docs) {
+    if (!existingShareIds.has(doc.id)) {
+      await doc.ref.delete().catch(() => undefined);
+    }
+  }
 
   return referenced;
 }
@@ -52,9 +77,9 @@ export async function collectReferencedVideoPaths(): Promise<Set<string>> {
  * (封印に失敗したまま残っていると、署名付き URL の意味が無くなる)。
  */
 export async function sweepRushVideos(minAgeMs: number = DEFAULT_MIN_AGE_MS): Promise<SweepResult> {
-  const referenced = await collectReferencedVideoPaths();
-  const [files] = await getStorage().bucket().getFiles({ prefix: 'rushVideos/' });
   const now = Date.now();
+  const referenced = await collectReferencedVideoPaths(now);
+  const [files] = await getStorage().bucket().getFiles({ prefix: 'rushVideos/' });
 
   const result: SweepResult = {
     調べた数: files.length,

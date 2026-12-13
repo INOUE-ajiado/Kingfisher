@@ -5,11 +5,13 @@ import { createRushStrokeSender, RushStroke, subscribeRushStrokes } from '../../
 import {
   fromVideoPosition,
   isPointerFresh,
+  MAX_STROKE_POINTS,
   PointerPosition,
   PointerSample,
   pointerGlow,
   predictPointer,
   smoothTowards,
+  STROKE_LIFETIME_MS,
   strokeOpacity,
   strokeWidthPx,
   toVideoPosition,
@@ -79,6 +81,8 @@ export const RushPointerLayer: React.FC<RushPointerLayerProps> = ({
   const strokeSenderRef = useRef<ReturnType<typeof createRushStrokeSender> | null>(null);
   const drawingRef = useRef(drawing);
   drawingRef.current = drawing;
+  const appearanceRef = useRef(appearance);
+  appearanceRef.current = appearance;
   const isDrawingNowRef = useRef(false);
 
   /**
@@ -143,14 +147,34 @@ export const RushPointerLayer: React.FC<RushPointerLayerProps> = ({
         pointerSender.move(position);
         if (isDrawingNowRef.current) {
           strokeSender.extend(position);
+          const currentAppearance = appearanceRef.current;
           setOwnStrokes((prev) => {
             if (prev.length === 0) return prev;
             const last = prev[prev.length - 1];
             const tail = last.points[last.points.length - 1];
             if (tail && Math.hypot(position.x - tail.x, position.y - tail.y) < 0.002) return prev;
+            const nextPoints = [...last.points, position];
+            const nowServer = serverNow();
+            // 送信側 (rushDrawing.ts) と同じく MAX_STROKE_POINTS で分割し、消え方を全員と揃える
+            if (nextPoints.length >= MAX_STROKE_POINTS) {
+              const splitId = `own_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+              return [
+                ...prev.slice(0, -1),
+                { ...last, points: nextPoints, updatedAt: nowServer },
+                {
+                  id: splitId,
+                  by: pointerId,
+                  name: currentAppearance?.name ?? last.name,
+                  color: currentAppearance?.color ?? last.color,
+                  size: currentAppearance?.strokeSize ?? last.size,
+                  points: [position],
+                  updatedAt: nowServer,
+                },
+              ];
+            }
             return [
               ...prev.slice(0, -1),
-              { ...last, points: [...last.points, position], updatedAt: serverNow() },
+              { ...last, points: nextPoints, updatedAt: nowServer },
             ];
           });
         }
@@ -160,6 +184,8 @@ export const RushPointerLayer: React.FC<RushPointerLayerProps> = ({
     };
     const onDown = (e: PointerEvent) => {
       if (!drawingRef.current || e.button !== 0) return;
+      const currentAppearance = appearanceRef.current;
+      if (!currentAppearance) return;
       const position = positionOf(e);
       if (!position) return;
       e.preventDefault();
@@ -171,9 +197,9 @@ export const RushPointerLayer: React.FC<RushPointerLayerProps> = ({
         {
           id,
           by: pointerId,
-          name: appearance.name,
-          color: appearance.color,
-          size: appearance.strokeSize,
+          name: currentAppearance.name,
+          color: currentAppearance.color,
+          size: currentAppearance.strokeSize,
           points: [position],
           updatedAt: serverNow(),
         },
@@ -289,12 +315,24 @@ export const RushPointerLayer: React.FC<RushPointerLayerProps> = ({
     return () => cancelAnimationFrame(raf);
   }, [containerRef, videoRef]);
 
-  // 消えかけの線を描き直すため、線があるあいだは定期的に更新する
+  // 消えかけの線を描き直し、寿命切れの ownStrokes を回収する。
+  // また線が無いときでもリモートポインターの 5 秒タイムアウトが効くよう定期更新する。
+  const hasStrokes = strokes.length > 0 || ownStrokes.length > 0;
+  const hasRemotePointers = remote.some((p) => p.id !== pointerId);
   useEffect(() => {
-    if (strokes.length === 0 && ownStrokes.length === 0) return;
-    const timer = setInterval(() => setTick((t) => t + 1), 250);
+    if (!hasStrokes && !hasRemotePointers) return;
+    const intervalMs = hasStrokes ? 250 : 1000;
+    const timer = setInterval(() => {
+      const nowServer = serverNow();
+      setOwnStrokes((prev) => {
+        if (prev.length === 0) return prev;
+        const alive = prev.filter((s) => nowServer - s.updatedAt < STROKE_LIFETIME_MS);
+        return alive.length === prev.length ? prev : alive;
+      });
+      setTick((t) => t + 1);
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, [strokes.length, ownStrokes.length]);
+  }, [hasStrokes, hasRemotePointers]);
 
   // 窓の大きさが変わったら描き直す
   useEffect(() => {

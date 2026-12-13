@@ -6,13 +6,19 @@ import {
   getDoc,
   getDocs,
   onSnapshot,
-  query,
-  where,
   updateDoc,
-  serverTimestamp,
 } from 'firebase/firestore';
+import {
+  ref as rtdbRef,
+  set as rtdbSet,
+  update as rtdbUpdate,
+  get as rtdbGet,
+  onValue as rtdbOnValue,
+  remove as rtdbRemove,
+} from 'firebase/database';
 import { ref, uploadBytesResumable, deleteObject } from 'firebase/storage';
 import { db, storage } from './firebase';
+import { rushDb, serverNow } from './rushRealtime';
 import { RetakeItem } from './retakeStore';
 import {
   computeRoomAccessKey,
@@ -181,12 +187,13 @@ export async function deleteRushVideoInStorage(videoPath: string): Promise<void>
 }
 
 /**
- * 同名のラッシュルームが存在するか確認
+ * 同名のラッシュルームが存在するか確認 (大文字・小文字を区別せずローカル一覧と一致させる)
  */
 export async function checkRoomNameExistsInDB(roomName: string): Promise<boolean> {
-  const q = query(collection(db, ROOMS), where('roomName', '==', roomName.trim()));
-  const snapshot = await getDocs(q);
-  return !snapshot.empty;
+  const target = roomName.trim().toLowerCase();
+  if (!target) return false;
+  const snapshot = await getDocs(collection(db, ROOMS));
+  return snapshot.docs.some((d) => String(d.data()?.roomName ?? '').trim().toLowerCase() === target);
 }
 
 /**
@@ -216,7 +223,7 @@ export async function createRushRoomInDB(room: {
   // 規則が「作成者のルームか」を読むので、ルームの文書を先に作る
   await setDoc(doc(db, ROOMS, roomId), newDoc);
 
-  const playbackId = await createRushPlaybackInDB(roomId);
+  const playbackId = await createRushPlaybackInDB(roomId, [hostEmail]);
   const accessKey = await computeRoomAccessKey(roomId, room.password);
   const access: RushAccessDoc = {
     videoPath: room.video?.path ?? null,
@@ -450,56 +457,138 @@ export function subscribeRushParticipants(
   );
 }
 
-// ─── 再生状態 (ホスト → 視聴者) ───────────────────────────────────────────────
+// ─── 再生状態 (ホスト → 視聴者: Realtime Database) ─────────────────────────────
 
-/** 再生状態の文書を作り、その ID を返す (ルームを作るときと、古いルームを開いたときに使う) */
-async function createRushPlaybackInDB(roomId: string): Promise<string> {
+/** RTDB ルールで完全一致チェックできるよう、前後カンマ付き小文字一覧へ整形する */
+function formatAllowedEmails(emails: string[]): string {
+  const list = Array.from(new Set(emails.map(normalizeEmail).filter(Boolean)));
+  return list.length > 0 ? `,${list.join(',')},` : '';
+}
+
+/** 再生状態のノードを作り、その ID を返す (ルームを作るときと、古いルームを開いたときに使う) */
+async function createRushPlaybackInDB(roomId: string, operatorEmails: string[] = []): Promise<string> {
   const playbackId = generatePlaybackId();
-  await setDoc(doc(db, PLAYBACK, playbackId), {
+  const payload: Record<string, unknown> = {
     roomId: normalizeRoomId(roomId),
     playing: false,
     position: 0,
-    updatedAt: serverTimestamp(),
-  });
+    updatedAt: serverNow(),
+  };
+  const allowedEmails = formatAllowedEmails(operatorEmails);
+  if (allowedEmails) payload.allowedEmails = allowedEmails;
+  await rtdbSet(rtdbRef(rushDb, `${PLAYBACK}/${playbackId}`), payload);
   return playbackId;
 }
 
-/** 古いルーム (再生状態の文書が無い) を開いたオペレーターが、後から作って access 文書に結びつける */
-export async function attachRushPlaybackInDB(roomId: string, accessKey: string): Promise<string> {
-  const playbackId = await createRushPlaybackInDB(roomId);
+/** 古いルーム (再生状態のノードが無い) を開いたオペレーターが、後から作って access 文書に結びつける */
+export async function attachRushPlaybackInDB(
+  roomId: string,
+  accessKey: string,
+  operatorEmails: string[] = []
+): Promise<string> {
+  const playbackId = await createRushPlaybackInDB(roomId, operatorEmails);
   await updateDoc(doc(db, ROOMS, roomId, ACCESS, accessKey), { playbackId, updatedAt: Date.now() });
   return playbackId;
 }
 
-export async function writeRushPlaybackInDB(playbackId: string, state: PlaybackState): Promise<void> {
-  await updateDoc(doc(db, PLAYBACK, playbackId), {
-    playing: state.playing,
-    position: state.position,
-    updatedAt: serverTimestamp(),
-  });
+/** ルームのオペレーター一覧を RTDB の rushPlayback 書き込み許可へ同期する */
+export async function syncRushPlaybackOperatorsInDB(
+  playbackId: string,
+  hostEmail: string,
+  operatorEmails: string[]
+): Promise<void> {
+  const allowedEmails = formatAllowedEmails([hostEmail, ...operatorEmails]);
+  if (!allowedEmails) return;
+  const nodeRef = rtdbRef(rushDb, `${PLAYBACK}/${playbackId}`);
+  const snap = await rtdbGet(nodeRef);
+  if (snap.exists()) {
+    await rtdbUpdate(nodeRef, { allowedEmails });
+  }
 }
 
 /**
- * 再生状態を購読する。受け取った瞬間の手元の時刻も渡す (位置の補間に使う)。
- * 自分が書いた直後の手元の反映 (hasPendingWrites) は、ホスト自身の画面なので無視してよい。
+ * 再生状態を Realtime Database へ書く。
+ * Firestore (1 文書あたり毎秒 1 回目安) ではなく RTDB に置くことで、
+ * タイムラインの連続ドラッグやコマ送り連打でも競合・遅延なく同期する。
+ */
+export async function writeRushPlaybackInDB(
+  playbackId: string,
+  state: PlaybackState,
+  clientId?: string
+): Promise<void> {
+  const payload: Record<string, unknown> = {
+    playing: state.playing,
+    position: Math.max(0, Number(state.position) || 0),
+    updatedAt: state.updatedAt ?? serverNow(),
+  };
+  if (clientId) payload.by = clientId;
+  // update を使うことで roomId や allowedEmails を消さずに再生状態だけ更新する
+  await rtdbUpdate(rtdbRef(rushDb, `${PLAYBACK}/${playbackId}`), payload);
+}
+
+/**
+ * 再生状態を購読する。
+ *
+ * - サーバー基準時刻 (updatedAt) をそのまま渡すことで、途中参加した視聴者も
+ *   「ホストが再生を始めてから今までに進んだ位置」へ即座に追従できる。
+ * - clientId が一致する書き込みは自分自身のエコーなので無視する (手元へは先行反映済み)。
+ * - RTDB にまだ値が無い古いルームでは、旧 Firestore 文書から 1 回だけ初期位置を読み込む。
  */
 export function subscribeRushPlayback(
   playbackId: string,
   onUpdate: (state: PlaybackState, receivedAt: number) => void,
-  onError?: (error: Error) => void
+  onError?: (error: Error) => void,
+  clientId?: string
 ): () => void {
-  return onSnapshot(
-    doc(db, PLAYBACK, playbackId),
+  let cancelled = false;
+  let checkedLegacy = false;
+
+  const off = rtdbOnValue(
+    rtdbRef(rushDb, `${PLAYBACK}/${playbackId}`),
     (snap) => {
-      if (!snap.exists() || snap.metadata.hasPendingWrites) return;
-      const d = snap.data();
-      onUpdate({ playing: !!d.playing, position: Number(d.position) || 0 }, Date.now());
+      if (cancelled) return;
+      const d = snap.val() as {
+        playing?: boolean;
+        position?: number;
+        updatedAt?: number;
+        by?: string;
+      } | null;
+
+      if (!d) {
+        if (!checkedLegacy) {
+          checkedLegacy = true;
+          void getDoc(doc(db, PLAYBACK, playbackId))
+            .then((legacySnap) => {
+              if (cancelled || !legacySnap.exists()) return;
+              const ld = legacySnap.data();
+              onUpdate(
+                { playing: !!ld.playing, position: Number(ld.position) || 0 },
+                serverNow()
+              );
+            })
+            .catch(() => undefined);
+        }
+        return;
+      }
+
+      if (clientId && d.by === clientId) return;
+
+      const updatedAt = typeof d.updatedAt === 'number' && Number.isFinite(d.updatedAt) ? d.updatedAt : serverNow();
+      onUpdate(
+        { playing: !!d.playing, position: Number(d.position) || 0, updatedAt },
+        updatedAt
+      );
     },
     (error) => {
       console.error('Error watching rush playback:', error);
       onError?.(error);
     }
   );
+
+  return () => {
+    cancelled = true;
+    off();
+  };
 }
 
 /**
@@ -532,12 +621,23 @@ export async function deleteRushRoomInDB(
     }
   }
 
-  // 0b. 再生状態の文書
+  // 0b. 再生状態・ポインター・描き込みのノード (RTDB ＆ 旧 Firestore 互換)
   if (access.playbackId) {
+    for (const rtdbPath of [
+      `${PLAYBACK}/${access.playbackId}`,
+      `rushPointers/${access.playbackId}`,
+      `rushStrokes/${access.playbackId}`,
+    ]) {
+      try {
+        await rtdbRemove(rtdbRef(rushDb, rtdbPath));
+      } catch (err) {
+        console.warn(`Failed to delete ${rtdbPath} from RTDB:`, err);
+      }
+    }
     try {
       await deleteDoc(doc(db, PLAYBACK, access.playbackId));
     } catch (err) {
-      console.warn('Failed to delete rush playback:', err);
+      console.warn('Failed to delete legacy rush playback from Firestore:', err);
     }
   }
 

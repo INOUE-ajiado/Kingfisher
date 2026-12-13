@@ -2,6 +2,34 @@
   "rules": {
     ".read": false,
     ".write": false,
+    "rushPlayback": {
+      "$playbackId": {
+        ".read": true,
+        ".write": "auth != null && auth.token.email_verified == true && auth.token.email.matches(/@ajiado[.]co[.]jp$/) && (!data.exists() || !data.child('allowedEmails').exists() || data.child('allowedEmails').val().contains(',' + auth.token.email.toLowerCase() + ','))",
+        ".validate": "newData.hasChildren(['playing', 'position', 'updatedAt'])",
+        "roomId": {
+          ".validate": "newData.isString() && newData.val().length <= 64"
+        },
+        "allowedEmails": {
+          ".validate": "newData.isString() && newData.val().length <= 2000"
+        },
+        "playing": {
+          ".validate": "newData.isBoolean()"
+        },
+        "position": {
+          ".validate": "newData.isNumber() && newData.val() >= 0"
+        },
+        "updatedAt": {
+          ".validate": "newData.isNumber()"
+        },
+        "by": {
+          ".validate": "newData.isString() && newData.val().length <= 64"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
     "rushPointers": {
       "$playbackId": {
         ".read": true,

@@ -14,12 +14,12 @@ import {
 import { RushShareEntry } from '../../engine/rushService';
 import {
   createRushShareInDB,
+  deleteRushShareInDB,
   removeRushShareEntriesInDB,
   revokeRushShareInDB,
   RushShareDoc,
   RushShareViewer,
   subscribeRushShare,
-  subscribeRushShareViewers,
 } from '../../engine/rushShareService';
 
 interface RushSharePanelProps {
@@ -29,6 +29,8 @@ interface RushSharePanelProps {
   videoPath: string | null;
   playbackId: string | null;
   shares: RushShareEntry[];
+  /** 親 (RushWindow) で購読済みの視聴者一覧を受け取り、Firestore の二重購読を防ぐ */
+  viewersByShare?: Record<string, RushShareViewer[]>;
   userEmail: string;
 }
 
@@ -69,6 +71,7 @@ export const RushSharePanel: React.FC<RushSharePanelProps> = ({
   videoPath,
   playbackId,
   shares,
+  viewersByShare,
   userEmail,
 }) => {
   const [password, setPassword] = useState(generateGuestPassword);
@@ -135,6 +138,15 @@ export const RushSharePanel: React.FC<RushSharePanelProps> = ({
 
   const handleClearClosed = async () => {
     try {
+      const toDelete = shares.filter((s) => statusOf(s) === 'revoked' || statusOf(s) === 'expired');
+      // 共有本体 (rushShares / rushShareSecrets / viewers) も削除し、シークレット残留や Storage 掃除阻害を防ぐ
+      await Promise.all(
+        toDelete.map((s) =>
+          deleteRushShareInDB(s.shareId).catch((err) =>
+            console.warn(`Failed to delete closed rush share ${s.shareId}:`, err)
+          )
+        )
+      );
       // まだ読めていないものは、消さずに残す
       await removeRushShareEntriesInDB(
         roomId,
@@ -236,6 +248,7 @@ export const RushSharePanel: React.FC<RushSharePanelProps> = ({
               roomName={roomName}
               status={statusOf(entry)}
               share={statuses[entry.shareId] ?? null}
+              viewers={viewersByShare?.[entry.shareId] ?? []}
               now={now}
               onDoc={(doc) => setStatuses((prev) => ({ ...prev, [entry.shareId]: doc }))}
             />
@@ -258,29 +271,34 @@ const ShareRow: React.FC<{
   status: ShareStatus | null;
   /** 共有の文書 (期限や停止はこれが正) */
   share: RushShareDoc | null;
+  viewers: RushShareViewer[];
   now: number;
   onDoc: (doc: RushShareDoc | null) => void;
-}> = ({ entry, roomName, status, share, now, onDoc }) => {
-  const [viewers, setViewers] = useState<RushShareViewer[]>([]);
+}> = ({ entry, roomName, status, share, viewers, now, onDoc }) => {
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 親が毎回新しい関数を渡してくるので、購読し直さないよう ref 経由で呼ぶ
   const onDocRef = useRef(onDoc);
   onDocRef.current = onDoc;
   useEffect(() => subscribeRushShare(entry.shareId, (doc) => onDocRef.current(doc)), [entry.shareId]);
-  useEffect(
-    () => subscribeRushShareViewers(entry.shareId, setViewers),
-    [entry.shareId]
-  );
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
 
   const handleCopy = async () => {
+    if (!share) return;
     try {
-      await navigator.clipboard.writeText(buildGuestInvite(roomName, entry, share?.expiresAt ?? 0));
+      await navigator.clipboard.writeText(buildGuestInvite(roomName, entry, share.expiresAt));
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopied(false), 2000);
     } catch (err) {
       console.error(err);
+      alert('クリップボードへのコピーに失敗しました。ブラウザの権限を確認してください。');
     }
   };
 
@@ -319,7 +337,8 @@ const ShareRow: React.FC<{
         <div className="flex gap-1">
           <button
             onClick={() => void handleCopy()}
-            className="flex-1 py-1 rounded bg-white/10 hover:bg-white/20 text-slate-200 flex items-center justify-center gap-1 text-[10px] font-bold"
+            disabled={!share}
+            className="flex-1 py-1 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 text-slate-200 flex items-center justify-center gap-1 text-[10px] font-bold"
           >
             {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
             {copied ? 'コピーしました' : '招待文をコピー'}

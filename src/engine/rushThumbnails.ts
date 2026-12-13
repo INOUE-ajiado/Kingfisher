@@ -54,7 +54,8 @@ async function generateVideoThumbnails(
     for (let i = 0; i < count; i++) {
       if (isCancelled()) return [];
       video.currentTime = (i + 0.5) * interval;
-      await waitForEvent(video, 'seeked', SEEK_TIMEOUT_MS);
+      const seeked = await waitForEvent(video, 'seeked', SEEK_TIMEOUT_MS);
+      if (!seeked) continue;
       try {
         ctx.drawImage(video, 0, 0, THUMB_WIDTH, THUMB_HEIGHT);
         generated.push(canvas.toDataURL('image/jpeg', 0.5));
@@ -99,9 +100,10 @@ export class VideoFrameSampler {
   private readonly ctx: CanvasRenderingContext2D | null;
   /** コマ → JPEG の data URL。Map の挿入順を古い順として使い、上限を超えたら古いものから捨てる */
   private readonly cache = new Map<number, string>();
-  private readonly ready: Promise<boolean>;
+  private ready: Promise<boolean>;
   private wanted: number[] = [];
   private running = false;
+  private paused = false;
   private disposed = false;
   private failed = false;
   private notifyScheduled = false;
@@ -120,18 +122,45 @@ export class VideoFrameSampler {
     this.video.crossOrigin = 'anonymous';
     this.video.muted = true;
     this.video.playsInline = true;
-    this.video.preload = 'auto';
-    this.video.src = src;
+    // ⚠️ preload='auto' にすると本編再生の裏で動画丸ごと二重ダウンロードが走る。
+    // メタデータだけ先に読み、必要なコマをシークするときだけ Range 取得させる。
+    this.video.preload = 'metadata';
 
     this.canvas = document.createElement('canvas');
     this.canvas.width = options.width;
     this.canvas.height = options.height;
     this.ctx = this.canvas.getContext('2d');
 
-    this.ready = waitForEvent(this.video, 'loadedmetadata', 15000).then((ok) => {
+    this.ready = this.loadSource(src);
+  }
+
+  private loadSource(src: string): Promise<boolean> {
+    this.failed = false;
+    this.video.src = src;
+    return waitForEvent(this.video, 'loadedmetadata', 15000).then((ok) => {
       if (!ok || !this.ctx) this.markFailed();
       return ok && !!this.ctx;
     });
+  }
+
+  /**
+   * 同じ動画の署名付き URL だけが更新されたとき、切り出し済みキャッシュを保ったまま src だけ差し替える。
+   */
+  updateSrc(src: string): void {
+    if (this.disposed || this.video.src === src) return;
+    this.ready = this.loadSource(src);
+    if (!this.paused && this.wanted.length > 0) void this.pump();
+  }
+
+  /**
+   * 本編再生中は裏シークを一時停止し、ネットワーク帯域とハードウェアデコーダを本編へ譲る。
+   */
+  setPaused(paused: boolean): void {
+    if (this.paused === paused) return;
+    this.paused = paused;
+    if (!paused && !this.disposed && !this.failed && this.wanted.length > 0) {
+      void this.pump();
+    }
   }
 
   get isFailed(): boolean {
@@ -151,7 +180,7 @@ export class VideoFrameSampler {
   want(frames: number[]): void {
     if (this.disposed || this.failed) return;
     this.wanted = frames.filter((f) => !this.cache.has(f));
-    void this.pump();
+    if (!this.paused) void this.pump();
   }
 
   dispose(): void {
@@ -178,19 +207,21 @@ export class VideoFrameSampler {
   }
 
   private async pump(): Promise<void> {
-    if (this.running) return;
+    if (this.running || this.paused) return;
     this.running = true;
     try {
       if (!(await this.ready)) return;
-      while (!this.disposed && !this.failed && this.wanted.length > 0) {
+      while (!this.disposed && !this.failed && !this.paused && this.wanted.length > 0) {
         const frame = this.wanted.shift()!;
         if (this.cache.has(frame)) continue;
 
         // コマの真ん中を指す (頭ちょうどだと 1 つ前のコマが出ることがある)
         const time = Math.min(Math.max(0, (frame + 0.5) / this.fps), Math.max(0, this.video.duration - 0.001));
         this.video.currentTime = time;
-        await waitForEvent(this.video, 'seeked', SEEK_TIMEOUT_MS);
-        if (this.disposed) return;
+        const seeked = await waitForEvent(this.video, 'seeked', SEEK_TIMEOUT_MS);
+        if (this.disposed || this.paused) return;
+        // シークがタイムアウト・失敗した場合は直前の映像が残っているため誤キャッシュしない
+        if (!seeked) continue;
 
         try {
           this.drawCover();

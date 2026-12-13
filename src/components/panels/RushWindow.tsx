@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   Video,
   Volume2,
@@ -23,6 +23,8 @@ import {
   Eraser,
   Link2,
   Play,
+  RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 import { usePaintStore } from '../../store/usePaintStore';
 import { useFullscreen } from '../../hooks/useFullscreen';
@@ -37,6 +39,7 @@ import {
   addRushRetakeInDB,
   deleteRushRetakeInDB,
   attachRushPlaybackInDB,
+  syncRushPlaybackOperatorsInDB,
   joinRushParticipantInDB,
   heartbeatRushParticipantInDB,
   leaveRushParticipantInDB,
@@ -46,6 +49,7 @@ import {
 } from '../../engine/rushService';
 import { subscribeRushShareViewers, RushShareViewer } from '../../engine/rushShareService';
 import { useRushSharedPlayback } from '../../hooks/useRushPlaybackSync';
+import { useRushVideoUrl } from '../../hooks/useRushVideoUrl';
 import { RushSharePanel } from './RushSharePanel';
 import { RushPointerLayer } from '../common/RushPointerLayer';
 import {
@@ -109,7 +113,6 @@ export const RushWindow: React.FC = () => {
   const roomName = usePaintStore((s) => s.roomName);
   const roomPassword = usePaintStore((s) => s.roomPassword);
   const accessKey = usePaintStore((s) => s.rushAccessKey);
-  const videoUrl = usePaintStore((s) => s.videoUrl);
   const thumbnails = usePaintStore((s) => s.rushThumbnails);
   const isMaximized = usePaintStore((s) => s.paneLayout.maximized === 'rush');
   const isLive = usePaintStore((s) => s.isLive);
@@ -121,7 +124,6 @@ export const RushWindow: React.FC = () => {
   const setRushLive = usePaintStore((s) => s.setRushLive);
   const setRushSpeakerMuted = usePaintStore((s) => s.setRushSpeakerMuted);
   const updateRushRetakes = usePaintStore((s) => s.updateRushRetakes);
-  const setRushVideo = usePaintStore((s) => s.setRushVideo);
   const setRushVideoMeta = usePaintStore((s) => s.setRushVideoMeta);
   const openRushAuthModal = usePaintStore((s) => s.openRushAuthModal);
 
@@ -173,10 +175,28 @@ export const RushWindow: React.FC = () => {
 
   // 再生の同期と外部共有 (ルームの access 文書から)
   const [videoPath, setVideoPath] = useState<string | null>(null);
-  const [videoError, setVideoError] = useState<string | null>(null);
   const [playbackId, setPlaybackId] = useState<string | null>(null);
   const [shares, setShares] = useState<RushShareEntry[]>([]);
   const attachingPlaybackRef = useRef(false);
+
+  const fetchRoomVideoUrl = useCallback(() => {
+    return getRushRoomVideoUrl(roomId!, accessKey!);
+  }, [roomId, accessKey]);
+
+  const videoUrlState = useRushVideoUrl({
+    enabled: Boolean(roomId && accessKey && videoPath),
+    resetKey: `${roomId ?? ''}:${accessKey ?? ''}:${videoPath ?? ''}`,
+    fetchUrl: fetchRoomVideoUrl,
+    videoRef,
+    managedBySync: Boolean(playbackId),
+    formatError: describeFunctionError,
+  });
+  const videoUrl = videoUrlState.videoUrl;
+  const videoError = videoUrlState.error;
+
+  useEffect(() => {
+    usePaintStore.getState().setRushVideo(videoUrl, usePaintStore.getState().videoName, undefined);
+  }, [videoUrl]);
 
   // リテイクメモ入力フォーム
   const [inputText, setInputText] = useState('');
@@ -188,20 +208,45 @@ export const RushWindow: React.FC = () => {
 
   // 参加者 (社内は participants、社外は共有ごとの viewers)
   const [participants, setParticipants] = useState<RushParticipantDoc[]>([]);
+  const participantsRef = useRef<RushParticipantDoc[]>([]);
+  participantsRef.current = participants;
   const [guestViewers, setGuestViewers] = useState<Record<string, RushShareViewer[]>>({});
   const [now, setNow] = useState(Date.now());
   const participantIdRef = useRef<string>('');
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // オペレーター管理 State
   const [operatorEmails, setOperatorEmails] = useState<string[]>([]);
   const [newOpEmail, setNewOpEmail] = useState('');
   const [hostEmail, setHostEmail] = useState('');
 
+  // オペレーター権限が解除されたら描画・設定パネルも閉じる
+  useEffect(() => {
+    if (!isHost) {
+      setIsDrawing(false);
+      setPointerPanelOpen(false);
+    }
+  }, [isHost]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
+
   /**
    * 再生はルーム全体で 1 つ。オペレーターも含めて全員がこの状態に追従し、
    * オペレーターの操作は自分の映像ではなく、この状態を書き換える。
    */
   const playback = useRushSharedPlayback({ videoRef, videoUrl, playbackId, fps, canControl: isHost });
+
+  // オペレーター権限リストを RTDB の rushPlayback 書き込み許可へ同期する
+  useEffect(() => {
+    if (!isHost || !playbackId || !hostEmail) return;
+    void syncRushPlaybackOperatorsInDB(playbackId, hostEmail, operatorEmails).catch((err) =>
+      console.warn('Failed to sync rush playback operators:', err)
+    );
+  }, [isHost, playbackId, hostEmail, operatorEmails]);
 
   // ルームの文書 (オペレーター・LIVE) をリアルタイム同期 ＆ 権限判定
   useEffect(() => {
@@ -225,10 +270,20 @@ export const RushWindow: React.FC = () => {
 
   // 動画の在りか (後から差し替えられても追従する)
   useEffect(() => {
-    if (!roomId || !accessKey) return;
+    // ルーム切替・退室時に前ルームの状態を残さない
+    setVideoPath(null);
     setPlaybackId(null);
     setShares([]);
+    setCurrentTime(0);
+    setDuration(0);
+    setIsPlaying(false);
+    setIsDrawing(false);
+    setPointerPanelOpen(false);
+    setParticipants([]);
+    setGuestViewers({});
     attachingPlaybackRef.current = false;
+
+    if (!roomId || !accessKey) return;
     return subscribeRushAccess(roomId, accessKey, (access) => {
       if (!access) return;
       setVideoPath(access.videoPath ?? null);
@@ -240,62 +295,14 @@ export const RushWindow: React.FC = () => {
       // 同期の仕組みより前に作られたルームには再生状態の文書が無い。オペレーターが開いたときに作る
       if (!access.playbackId && usePaintStore.getState().isHost && !attachingPlaybackRef.current) {
         attachingPlaybackRef.current = true;
-        void attachRushPlaybackInDB(roomId, accessKey).catch((err) => {
+        const allowed = [hostEmail, ...operatorEmails, user?.email || ''].filter(Boolean);
+        void attachRushPlaybackInDB(roomId, accessKey, allowed).catch((err) => {
           console.error('Failed to attach rush playback:', err);
           attachingPlaybackRef.current = false;
         });
       }
     });
-  }, [roomId, accessKey, setRushVideo]);
-
-  /**
-   * 動画の URL を Cloud Functions から受け取り、署名が切れる前に取り直す。
-   * ⚠️ 期限付きなので保存しないこと。ここだけで持ち回る。
-   */
-  useEffect(() => {
-    if (!roomId || !accessKey || !videoPath) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-
-    const load = async () => {
-      try {
-        const { videoUrl: url, expiresAt } = await getRushRoomVideoUrl(roomId, accessKey);
-        if (cancelled) return;
-        setVideoError(null);
-
-        /**
-         * ⚠️ URL を入れ替えると <video> は頭へ戻る。位置と再生状態を控えて戻すこと。
-         * 同期がすぐ直すとはいえ、映像が一瞬 0 秒へ飛ぶのが見えてしまう。
-         */
-        const video = videoRef.current;
-        const resumeAt = video?.currentTime ?? 0;
-        const wasPlaying = video ? !video.paused : false;
-        usePaintStore.getState().setRushVideo(url, usePaintStore.getState().videoName, undefined);
-        if (video && resumeAt > 0) {
-          const restore = () => {
-            video.removeEventListener('loadedmetadata', restore);
-            video.currentTime = resumeAt;
-            if (wasPlaying) void video.play().catch(() => undefined);
-          };
-          video.addEventListener('loadedmetadata', restore);
-        }
-
-        // 署名が切れる 5 分前に取り直す
-        timer = setTimeout(load, Math.max(5000, expiresAt - Date.now() - 5 * 60 * 1000));
-      } catch (err) {
-        console.error('Failed to get rush video url:', err);
-        if (cancelled) return;
-        setVideoError(describeFunctionError(err));
-        timer = setTimeout(load, 60 * 1000);
-      }
-    };
-    void load();
-
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [roomId, accessKey, videoPath]);
+  }, [roomId, accessKey, setRushVideoMeta]);
 
   /**
    * 自分がこのルームにいることを知らせ、一覧を購読する。
@@ -322,25 +329,44 @@ export const RushWindow: React.FC = () => {
       );
     }, 30 * 1000);
 
+    const clearLiveIfLastOperator = () => {
+      const store = usePaintStore.getState();
+      if (!store.isHost || !store.isLive) return;
+      const nowMs = Date.now();
+      const otherOperators = participantsRef.current.filter(
+        (p) => p.id !== participantId && p.isOperator && isViewerOnline(p.lastSeenAt, nowMs)
+      );
+      if (otherOperators.length === 0) {
+        void updateRushRoomStatusInDB(roomId, { isLive: false }).catch(() => undefined);
+      }
+    };
+
     const leave = () => void leaveRushParticipantInDB(roomId, accessKey, participantId).catch(() => undefined);
-    window.addEventListener('pagehide', leave);
+    const onPageHide = () => {
+      clearLiveIfLastOperator();
+      leave();
+    };
+    window.addEventListener('pagehide', onPageHide);
 
     const unsubscribe = subscribeRushParticipants(roomId, accessKey, (list) => {
       setParticipants(list);
-      // ずっと前に閉じた人の記録は、気づいた人が片づける
+      const canDeleteOthers = usePaintStore.getState().isHost;
+      // ずっと前に閉じた人の記録は、削除権限がある人 (オペレーターまたは本人) だけが片づける
       for (const p of list) {
         if (Date.now() - p.lastSeenAt > PRESENCE_STALE_MS) {
-          void leaveRushParticipantInDB(roomId, accessKey, p.id).catch(() => undefined);
+          if (canDeleteOthers || normalizeEmail(p.email) === myEmail) {
+            void leaveRushParticipantInDB(roomId, accessKey, p.id).catch(() => undefined);
+          }
         }
       }
     });
     return () => {
       clearInterval(beat);
-      window.removeEventListener('pagehide', leave);
+      window.removeEventListener('pagehide', onPageHide);
       unsubscribe();
       leave();
     };
-  }, [roomId, accessKey, user?.email, user?.displayName]);
+  }, [roomId, accessKey, user?.email, user?.displayName, myEmail]);
 
   /**
    * 社外の視聴者 (共有ごと)。
@@ -430,12 +456,18 @@ export const RushWindow: React.FC = () => {
     }
   };
 
-  // 退室。配信中のオペレーターが抜けるなら LIVE を落としておく (一覧に LIVE が残り続けないように)
+  // 退室。他に配信中のオペレーターが残っていない場合のみ LIVE を落とす
   const handleLeave = () => {
     if (roomId && isHost && isLive) {
-      void updateRushRoomStatusInDB(roomId, { isLive: false }).catch((err) =>
-        console.error('Failed to clear rush live status on leave:', err)
+      const nowMs = Date.now();
+      const otherOperators = participantsRef.current.filter(
+        (p) => p.id !== participantIdRef.current && p.isOperator && isViewerOnline(p.lastSeenAt, nowMs)
       );
+      if (otherOperators.length === 0) {
+        void updateRushRoomStatusInDB(roomId, { isLive: false }).catch((err) =>
+          console.error('Failed to clear rush live status on leave:', err)
+        );
+      }
     }
     leaveRushRoom();
   };
@@ -447,42 +479,45 @@ export const RushWindow: React.FC = () => {
   const handleCopyInvite = async () => {
     if (!roomId) return;
     // ⚠️ これは社内向け。社外の人には「外部共有」タブの /watch/... を渡すこと
-    const inviteText = [
+    const lines = [
       '[Kingfisher ラッシュ案内 / 社内向け]',
       `ルーム名: ${roomName}`,
       `ルームID: ${roomId}`,
-      `パスワード: ${roomPassword}`,
+      roomPassword ? `パスワード: ${roomPassword}` : 'パスワード: (ホストへご確認ください)',
       `URL: ${buildRushInviteUrl(window.location.origin, roomId)}`,
       '※ @ajiado.co.jp のアカウントでのログインが必要です。',
       '※ 社外の方へは、この案内ではなく「外部共有」で発行した視聴 URL をお渡しください。',
-    ].join('\n');
+    ];
     try {
-      await navigator.clipboard.writeText(inviteText);
+      await navigator.clipboard.writeText(lines.join('\n'));
       setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 2000);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopiedLink(false), 2000);
     } catch (e) {
       console.error(e);
+      alert('クリップボードへのコピーに失敗しました。ブラウザの権限を確認してください。');
     }
   };
 
-  // タイムコード計算
+  // タイムコード計算 (NaN や負数を安全に 0 扱い)
   const formatTC = (sec: number) => {
-    const total = Math.floor(sec);
+    const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
+    const total = Math.floor(safe);
     const h = String(Math.floor(total / 3600)).padStart(2, '0');
     const m = String(Math.floor((total % 3600) / 60)).padStart(2, '0');
     const s = String(total % 60).padStart(2, '0');
-    const f = String(Math.floor((sec % 1) * fps)).padStart(2, '0');
+    const f = String(Math.min(fps - 1, Math.floor((safe % 1) * fps + 1e-6))).padStart(2, '0');
     return `${h}:${m}:${s}+${f}`;
   };
 
-  const currentFrame = Math.floor(currentTime * fps);
+  const currentFrame = Math.floor(Math.max(0, Number.isFinite(currentTime) ? currentTime : 0) * fps + 1e-6);
 
   // 再生制御。手元の映像を直接動かさず、ルーム全体の再生状態を書き換える
-  const togglePlay = () => playback.controls.toggle();
+  const togglePlay = playback.controls.toggle;
 
-  const stepFrame = (frames: number) => playback.controls.step(frames);
+  const stepFrame = playback.controls.step;
 
-  const handleSeek = (newTime: number) => playback.controls.seek(newTime);
+  const handleSeek = playback.controls.seek;
 
   // どこをクリックしたかを覚えておく (並べて表示しているとき、キーをこの面へ向けるかの判断)
   useEffect(() => {
@@ -544,18 +579,22 @@ export const RushWindow: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown, { capture: true });
     return () => window.removeEventListener('keydown', handleKeyDown, { capture: true });
-  }, [isHost, isMaximized, isPlaying, duration, currentTime, fps]);
+  }, [isHost, isMaximized, togglePlay, stepFrame]);
 
-  // リテイクメモ追加
+  // リテイクメモ追加 (React state の遅延を避け <video> の最新 currentTime を使う)
   const handleAddRetake = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!inputText.trim() || !roomId || !accessKey) return;
 
-    const tc = formatTC(currentTime);
+    const liveTime = videoRef.current && Number.isFinite(videoRef.current.currentTime)
+      ? videoRef.current.currentTime
+      : currentTime;
+    const tc = formatTC(liveTime);
+    const frame = Math.floor(Math.max(0, liveTime) * fps + 1e-6);
     const newItem: RetakeItem = {
       id: `rtk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       timecode: tc,
-      frame: currentFrame,
+      frame,
       tag: selectedTag,
       text: inputText.trim(),
     };
@@ -881,13 +920,19 @@ ${describeBuild(readBuildEnv())}`}
               <video
                 ref={videoRef}
                 src={videoUrl}
+                crossOrigin="anonymous"
                 muted={isSpeakerMuted}
                 onTimeUpdate={() => {
+                  if (videoRef.current) setCurrentTime(videoRef.current.currentTime);
+                }}
+                onSeeked={() => {
                   if (videoRef.current) setCurrentTime(videoRef.current.currentTime);
                 }}
                 onLoadedMetadata={() => {
                   if (videoRef.current) setDuration(videoRef.current.duration);
                 }}
+                onCanPlay={videoUrlState.handleVideoReady}
+                onError={videoUrlState.handleVideoError}
                 onPlay={() => setIsPlaying(true)}
                 onPause={() => setIsPlaying(false)}
                 className="w-full h-full object-contain"
@@ -895,10 +940,40 @@ ${describeBuild(readBuildEnv())}`}
             ) : (
               <div className="text-center text-slate-500 p-6 select-none">
                 <Video className="w-12 h-12 mx-auto mb-2 opacity-30" />
-                <p className="text-sm font-medium">映像ストリーム待機中...</p>
-                <p className="text-xs opacity-70 mt-1">
-                  ホストがクラウドへ映像を配信すると、自動的にこちらへ表示されます
+                <p className="text-sm font-medium">
+                  {videoPath ? '映像を読み込んでいます...' : '映像ストリーム待機中...'}
                 </p>
+                <p className="text-xs opacity-70 mt-1">
+                  {videoError ?? 'ホストがクラウドへ映像を配信すると、自動的にこちらへ表示されます'}
+                </p>
+                {videoPath && videoError && (
+                  <button
+                    onClick={videoUrlState.reload}
+                    className="mt-3 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>再読み込み</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* 映像読み込みエラー時の案内＆再読み込みボタン */}
+            {videoUrl && videoError && (
+              <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+                <div className="max-w-md w-full rounded-xl bg-slate-900 border border-red-500/40 p-4 text-center space-y-3 shadow-2xl">
+                  <AlertTriangle className="w-7 h-7 text-amber-400 mx-auto" />
+                  <p className="text-xs text-slate-200 leading-relaxed">{videoError}</p>
+                  {!videoUrlState.isRecovering && (
+                    <button
+                      onClick={videoUrlState.reload}
+                      className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>映像を再読み込み</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -941,21 +1016,23 @@ ${describeBuild(readBuildEnv())}`}
                   ? videoError
                   : playback.error
                   ? playback.error
-                  : !playbackId
-                    ? '再生の同期を準備しています'
-                    : isHost
-                      ? playback.state?.playing
-                        ? 'ルーム全員と同じ再生位置です (再生中)'
-                        : 'ルーム全員と同じ再生位置です (停止中)'
-                      : playback.state?.playing
-                        ? 'オペレーターの再生に合わせています'
-                        : 'オペレーターが一時停止中'}
+                  : playback.isBuffering
+                    ? '映像を読み込み中... (完了後に自動で同期します)'
+                    : !playbackId
+                      ? '再生の同期を準備しています'
+                      : isHost
+                        ? playback.state?.playing
+                          ? 'ルーム全員と同じ再生位置です (再生中)'
+                          : 'ルーム全員と同じ再生位置です (停止中)'
+                        : playback.state?.playing
+                          ? 'オペレーターの再生に合わせています'
+                          : 'オペレーターが一時停止中'}
               </div>
             )}
 
             {/* 一般画面用: YouTube風 フルウィンドウ/フルスクリーンボタン (右下常時表示) */}
             {!isHost && (
-              <div className="absolute bottom-4 right-4 z-50">
+              <div className="absolute bottom-4 right-4 z-30">
                 <button
                   onClick={toggleFullscreen}
                   title={isFullscreen ? '通常表示に戻す' : 'YouTube風 フルスクリーン表示'}
@@ -982,6 +1059,7 @@ ${describeBuild(readBuildEnv())}`}
             <RushThumbnailBar
               videoRef={videoRef}
               videoUrl={videoUrl}
+              videoKey={videoPath}
               thumbnails={thumbnails}
               currentTime={currentTime}
               duration={duration}
@@ -1257,6 +1335,7 @@ ${describeBuild(readBuildEnv())}`}
                 videoPath={videoPath}
                 playbackId={playbackId}
                 shares={shares}
+                viewersByShare={guestViewers}
                 userEmail={user?.email || ''}
               />
             )}

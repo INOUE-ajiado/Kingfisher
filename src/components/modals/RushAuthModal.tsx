@@ -35,6 +35,13 @@ import {
 import { hasOperatorPrivilege, normalizeRoomId, readRoomIdFromSearch } from '../../engine/rushAccess';
 import { describeRushError } from '../../engine/rushErrors';
 import { generateThumbnailsFromFile } from '../../engine/rushThumbnails';
+import {
+  formatBytes,
+  probeLocalVideoFile,
+  RushVideoCheckResult,
+  RushVideoProbeMetadata,
+  validateRushVideoFile,
+} from '../../engine/rushVideoDiagnostics';
 
 const MIN_PASSWORD_LENGTH = 4;
 
@@ -60,6 +67,9 @@ export const RushAuthModal: React.FC = () => {
   const [roomIdInput, setRoomIdInput] = useState('');
   const [password, setPassword] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [videoMeta, setVideoMeta] = useState<RushVideoProbeMetadata | null>(null);
+  const [videoCheck, setVideoCheck] = useState<RushVideoCheckResult | null>(null);
+  const [isProbingVideo, setIsProbingVideo] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -114,6 +124,29 @@ export const RushAuthModal: React.FC = () => {
     }
   }, [isAuthModalOpen]);
 
+  // 選択された動画ファイルのサイズ・形式・解像度・ビットレートを事前チェック
+  useEffect(() => {
+    if (!selectedFile) {
+      setVideoMeta(null);
+      setVideoCheck(null);
+      setIsProbingVideo(false);
+      return;
+    }
+    let cancelled = false;
+    setVideoCheck(validateRushVideoFile(selectedFile));
+    setVideoMeta(null);
+    setIsProbingVideo(true);
+    void probeLocalVideoFile(selectedFile).then((meta) => {
+      if (cancelled) return;
+      setVideoMeta(meta);
+      setVideoCheck(validateRushVideoFile(selectedFile, meta));
+      setIsProbingVideo(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedFile]);
+
   if (!isAuthModalOpen) return null;
 
   // ホストの新規ルーム作成
@@ -132,6 +165,10 @@ export const RushAuthModal: React.FC = () => {
     }
     if (password.trim().length < MIN_PASSWORD_LENGTH) {
       setErrorMsg(`アクセスパスワードは ${MIN_PASSWORD_LENGTH} 文字以上で設定してください`);
+      return;
+    }
+    if (selectedFile && videoCheck?.blockingError) {
+      setErrorMsg(videoCheck.blockingError);
       return;
     }
 
@@ -187,6 +224,8 @@ export const RushAuthModal: React.FC = () => {
       setPassword('');
       setRoomName('');
       setSelectedFile(null);
+      setVideoMeta(null);
+      setVideoCheck(null);
     } catch (err) {
       console.error('Failed to upload video / create room:', err);
       // 上げた動画だけが残らないように片づける (残すと誰からも参照されない動画になる)
@@ -488,19 +527,55 @@ export const RushAuthModal: React.FC = () => {
                     <input
                       type="file"
                       accept="video/*,.mp4,.mov,.webm"
+                      onClick={(e) => {
+                        // 同じファイルを選び直しても onChange が必ず発火するようにクリアする
+                        e.currentTarget.value = '';
+                      }}
                       onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
                       className="absolute inset-0 opacity-0 cursor-pointer"
                     />
                     <UploadCloud className="w-6 h-6 mx-auto mb-1 text-amber-400" />
                     {selectedFile ? (
-                      <p className="text-amber-300 font-bold text-xs truncate">{selectedFile.name}</p>
+                      <div className="space-y-1">
+                        <p className="text-amber-300 font-bold text-xs truncate">{selectedFile.name}</p>
+                        <p className="text-[10px] text-slate-400 font-mono">
+                          {formatBytes(selectedFile.size)}
+                          {isProbingVideo && ' ・ 解析中...'}
+                          {!isProbingVideo && videoMeta?.width && videoMeta?.height
+                            ? ` ・ ${videoMeta.width}×${videoMeta.height}`
+                            : ''}
+                          {!isProbingVideo && videoMeta?.duration
+                            ? ` ・ ${Math.floor(videoMeta.duration / 60)}:${String(Math.floor(videoMeta.duration % 60)).padStart(2, '0')}`
+                            : ''}
+                          {!isProbingVideo && videoCheck?.estimatedBitrateBps
+                            ? ` ・ 約 ${(videoCheck.estimatedBitrateBps / 1_000_000).toFixed(1)} Mbps`
+                            : ''}
+                        </p>
+                      </div>
                     ) : (
                       <div>
                         <p className="text-slate-300 font-medium">映像ファイルを選択またはドラッグ＆ドロップ</p>
-                        <p className="text-[10px] text-slate-500 mt-0.5">MP4, MOV, WebM 等</p>
+                        <p className="text-[10px] text-slate-500 mt-0.5">推奨: MP4 (H.264 + AAC / 2GB未満 / 5〜10Mbps)</p>
                       </div>
                     )}
                   </div>
+
+                  {videoCheck?.blockingError && (
+                    <div className="mt-2 p-2.5 rounded-lg bg-red-950/60 border border-red-500/50 text-red-300 text-[11px] leading-relaxed">
+                      {videoCheck.blockingError}
+                    </div>
+                  )}
+
+                  {videoCheck && videoCheck.warnings.length > 0 && (
+                    <div className="mt-2 p-2.5 rounded-lg bg-amber-950/50 border border-amber-500/40 text-amber-200 text-[11px] space-y-1 leading-relaxed">
+                      {videoCheck.warnings.map((w, idx) => (
+                        <p key={idx} className="flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 mt-0.5" />
+                          <span>{w}</span>
+                        </p>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {/* アップロード進捗表示 */}
@@ -522,7 +597,7 @@ export const RushAuthModal: React.FC = () => {
                 <div className="pt-2">
                   <button
                     type="submit"
-                    disabled={isUploading}
+                    disabled={isUploading || !!videoCheck?.blockingError}
                     className="w-full py-2.5 bg-amber-500 hover:bg-amber-400 disabled:bg-slate-700 disabled:text-slate-400 text-slate-950 font-bold rounded-lg transition-colors flex items-center justify-center gap-2 text-sm shadow-lg shadow-amber-500/20"
                   >
                     <ShieldCheck className="w-4 h-4" />

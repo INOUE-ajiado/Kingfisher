@@ -178,9 +178,13 @@ export async function fetchRushShare(shareId: string): Promise<RushShareDoc | nu
   return snap.exists() ? (snap.data() as RushShareDoc) : null;
 }
 
-/** 在席の合図。名乗るのは関数 (joinRushShare) の仕事 */
-export async function heartbeatRushShareViewer(shareId: string, viewerId: string): Promise<void> {
-  await updateDoc(doc(db, SHARES, shareId, VIEWERS, viewerId), { lastSeenAt: Date.now() });
+/** 在席の合図。名乗るのは関数 (joinRushShare) の仕事。タブ終了時は lastSeenAt = 0 で即離席を示す */
+export async function heartbeatRushShareViewer(
+  shareId: string,
+  viewerId: string,
+  lastSeenAt: number = Date.now()
+): Promise<void> {
+  await updateDoc(doc(db, SHARES, shareId, VIEWERS, viewerId), { lastSeenAt });
 }
 
 /** 視聴者の一覧 (オペレーター用)。参加順 */

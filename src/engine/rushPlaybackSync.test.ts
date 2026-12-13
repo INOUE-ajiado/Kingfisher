@@ -3,8 +3,10 @@ import {
   commandSeek,
   commandStep,
   commandToggle,
+  computePlaybackCorrection,
   createThrottledWriter,
   expectedPosition,
+  PLAYBACK_SEEK_COOLDOWN_MS,
   shouldResync,
 } from './rushPlaybackSync';
 
@@ -63,13 +65,18 @@ describe('オペレーターの操作 → 全員に配る再生状態', () => {
     expect(commandSeek(paused, 7, 10)).toEqual({ playing: false, position: 7 });
   });
 
-  it('コマ送りは止めてから動かす', () => {
-    expect(commandStep(playing, 3, 1, 24, 10)).toEqual({ playing: false, position: 3 + 1 / 24 });
-    expect(commandStep(playing, 3, -10, 24, 10).position).toBeCloseTo(3 - 10 / 24);
+  it('コマ送りは止めてからコマ中央へスナップして動かす', () => {
+    // 3 秒 = 72 コマ目 → +1 コマ = 73 コマ目中央 (73.5 / 24)
+    expect(commandStep(playing, 3, 1, 24, 10)).toEqual({ playing: false, position: 73.5 / 24 });
+    // 3 秒 (72 コマ目) → -10 コマ = 62 コマ目中央 (62.5 / 24)
+    expect(commandStep(playing, 3, -10, 24, 10).position).toBeCloseTo(62.5 / 24);
+    // ブラウザの丸め誤差で 73 コマ目頭よりわずかに手前 (73/24 - 1e-7) でも 73 コマ目として扱われ次へ進む
+    expect(commandStep(paused, 73 / 24 - 1e-8, 1, 24, 10).position).toBeCloseTo(74.5 / 24);
   });
 
   it('端をはみ出さない。尺が分からないうちは下だけ止める', () => {
-    expect(commandStep(paused, 9.99, 10, 24, 10).position).toBe(10);
+    // 10 秒 24fps = 最終コマは 239 コマ目 (239.5 / 24)
+    expect(commandStep(paused, 9.99, 10, 24, 10).position).toBeCloseTo(239.5 / 24);
     expect(commandStep(paused, 0.01, -10, 24, 10).position).toBe(0);
     expect(commandSeek(paused, 99, Number.NaN).position).toBe(99);
   });
@@ -130,5 +137,76 @@ describe('書き込みの間引き', () => {
     vi.advanceTimersByTime(1000);
     expect(written).toEqual([1]);
     vi.useRealTimers();
+  });
+});
+
+describe('バッファリング抑止と滑らかな同期補正 (computePlaybackCorrection)', () => {
+  const base = {
+    actual: 10,
+    expected: 10,
+    playing: true,
+    fps: 24,
+    readyState: 4,
+    seeking: false,
+    now: 10000,
+    lastSeekAt: 0,
+  };
+
+  it('バッファ不足 (readyState < 3) または seeking 中は強制シークせず待つ', () => {
+    const res1 = computePlaybackCorrection({ ...base, expected: 13, readyState: 2 });
+    expect(res1).toEqual({ seekTo: null, playbackRate: 1, buffering: true });
+
+    const res2 = computePlaybackCorrection({ ...base, expected: 13, seeking: true });
+    expect(res2).toEqual({ seekTo: null, playbackRate: 1, buffering: true });
+  });
+
+  it('0.15秒以内の微小なズレは何もしない (速度1.0)', () => {
+    const res = computePlaybackCorrection({ ...base, expected: 10.1 });
+    expect(res).toEqual({ seekTo: null, playbackRate: 1, buffering: false });
+  });
+
+  it('0.15〜1.2秒のズレはシークせず再生速度の微調整で追いつかせる', () => {
+    const behind = computePlaybackCorrection({ ...base, actual: 10, expected: 10.5 });
+    expect(behind.seekTo).toBeNull();
+    expect(behind.playbackRate).toBeGreaterThan(1);
+    expect(behind.playbackRate).toBeLessThanOrEqual(1.08);
+
+    const ahead = computePlaybackCorrection({ ...base, actual: 10.5, expected: 10 });
+    expect(ahead.seekTo).toBeNull();
+    expect(ahead.playbackRate).toBeLessThan(1);
+    expect(ahead.playbackRate).toBeGreaterThanOrEqual(0.92);
+  });
+
+  it('1.2秒超のズレはクールダウン経過後のみ強制シークし、クールダウン中は速度補正に留める', () => {
+    const seek = computePlaybackCorrection({ ...base, actual: 10, expected: 12, lastSeekAt: 0, now: 10000 });
+    expect(seek).toEqual({ seekTo: 12, playbackRate: 1, buffering: false });
+
+    const cooled = computePlaybackCorrection({
+      ...base,
+      actual: 10,
+      expected: 12,
+      lastSeekAt: 10000 - PLAYBACK_SEEK_COOLDOWN_MS + 500,
+      now: 10000,
+    });
+    expect(cooled.seekTo).toBeNull();
+    expect(cooled.playbackRate).toBe(1.08);
+  });
+
+  it('オペレーターの明示操作 (forceSeek) はクールダウンに関係なく即座にシークする', () => {
+    const res = computePlaybackCorrection({
+      ...base,
+      actual: 10,
+      expected: 25,
+      lastSeekAt: 9900,
+      now: 10000,
+      forceSeek: true,
+    });
+    expect(res.seekTo).toBe(25);
+    expect(res.playbackRate).toBe(1);
+  });
+
+  it('停止中は半コマ以上のズレでシークし、速度は常に1に戻す', () => {
+    const res = computePlaybackCorrection({ ...base, playing: false, actual: 10, expected: 10.1 });
+    expect(res).toEqual({ seekTo: 10.1, playbackRate: 1, buffering: false });
   });
 });

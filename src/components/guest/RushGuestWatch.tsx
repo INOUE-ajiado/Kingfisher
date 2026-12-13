@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useFullscreen } from '../../hooks/useFullscreen';
-import { Video, Lock, User, Play, Volume2, VolumeX, Maximize, Minimize, AlertTriangle } from 'lucide-react';
+import { Video, Lock, User, Play, Volume2, VolumeX, Maximize, Minimize, AlertTriangle, RefreshCw } from 'lucide-react';
 import { normalizeViewerName, shareStatus, MAX_VIEWER_NAME_LENGTH } from '../../engine/rushAccess';
 import {
   fetchRushShare,
@@ -11,12 +11,12 @@ import {
 import { joinRushShare, refreshRushShareVideoUrl } from '../../engine/rushFunctions';
 import { describeRushError, isRushShareClosed } from '../../engine/rushErrors';
 import { useRushSharedPlayback } from '../../hooks/useRushPlaybackSync';
+import { useRushVideoUrl } from '../../hooks/useRushVideoUrl';
+import { serverNow } from '../../engine/rushRealtime';
 import { RushPointerLayer } from '../common/RushPointerLayer';
 
 const FPS = 24;
 const HEARTBEAT_MS = 30 * 1000;
-/** 署名が切れるこれだけ前に URL を取り直す */
-const URL_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const NAME_STORAGE_KEY = 'kingfisher_rush_guest_name';
 
 function formatTC(sec: number): string {
@@ -114,10 +114,12 @@ export const RushGuestWatch: React.FC<{ shareId: string }> = ({ shareId }) => {
           setPhase({ kind: 'closed', message: 'この URL の共有は見つかりませんでした。URL をご確認ください。' });
           return;
         }
-        const status = shareStatus(share, Date.now());
-        if (status === 'revoked') setPhase({ kind: 'closed', message: 'この共有は終了しました。' });
-        else if (status === 'expired') setPhase({ kind: 'closed', message: 'この共有は有効期限が切れています。' });
-        else {
+        // 端末時計のズレで有効な共有を誤って弾かないよう、サーバー基準時刻 + 60 秒の猶予で事前判定する
+        // (最終的な厳密判定は入室時の Cloud Functions がサーバー時刻で行う)
+        if (share.revoked) setPhase({ kind: 'closed', message: 'この共有は終了しました。' });
+        else if (share.expiresAt < serverNow() - 60 * 1000) {
+          setPhase({ kind: 'closed', message: 'この共有は有効期限が切れています。' });
+        } else {
           document.title = `${share.roomName} - ラッシュ試写`;
           setPhase({ kind: 'form', share });
         }
@@ -308,8 +310,6 @@ const WatchScreen: React.FC<{
   playbackId: string | null;
   onClosed: (message: string) => void;
 }> = ({ shareId, share, password, viewerId, name, initialVideoUrl, initialExpiresAt, playbackId, onClosed }) => {
-  const [videoUrl, setVideoUrl] = useState(initialVideoUrl);
-  const [urlExpiresAt, setUrlExpiresAt] = useState(initialExpiresAt);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
@@ -317,6 +317,39 @@ const WatchScreen: React.FC<{
   /** 操作類を出しているか (動かしたら出して、しばらくすると消す) */
   const [chromeVisible, setChromeVisible] = useState(true);
   const chromeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const initialSigned = useMemo(
+    () => ({ videoUrl: initialVideoUrl, expiresAt: initialExpiresAt }),
+    [initialVideoUrl, initialExpiresAt]
+  );
+
+  const fetchNextUrl = useCallback(
+    () => refreshRushShareVideoUrl(shareId, password, viewerId),
+    [shareId, password, viewerId]
+  );
+
+  const handleFatalUrlError = useCallback(
+    (err: unknown) => {
+      if (isRushShareClosed(err)) {
+        onClosed(describeRushError(err));
+        return true;
+      }
+      return false;
+    },
+    [onClosed]
+  );
+
+  const videoUrlState = useRushVideoUrl({
+    enabled: true,
+    resetKey: `${shareId}:${viewerId}`,
+    initial: initialSigned,
+    fetchUrl: fetchNextUrl,
+    videoRef,
+    managedBySync: Boolean(playbackId),
+    formatError: describeRushError,
+    onFatalError: handleFatalUrlError,
+  });
+  const videoUrl = videoUrlState.videoUrl;
 
   const showChrome = useCallback(() => {
     setChromeVisible(true);
@@ -332,13 +365,13 @@ const WatchScreen: React.FC<{
   }, [showChrome]);
   const follower = useRushSharedPlayback({ videoRef, videoUrl, playbackId, fps: FPS, canControl: false });
 
-  // 停止・期限切れを見張る
+  // 停止・期限切れを見張る (端末時計ではなくサーバー基準時刻で判定)
   useEffect(() => {
     const unsubscribe = subscribeRushShare(shareId, (doc) => {
       if (!doc) onClosed('この共有は終了しました。');
-      else if (shareStatus(doc, Date.now()) === 'revoked') onClosed('この共有は終了しました。');
+      else if (shareStatus(doc, serverNow()) === 'revoked') onClosed('この共有は終了しました。');
     });
-    const untilExpiry = share.expiresAt - Date.now();
+    const untilExpiry = share.expiresAt - serverNow();
     const timer = setTimeout(() => onClosed('この共有は有効期限が切れました。'), Math.max(0, Math.min(untilExpiry, 2 ** 31 - 1)));
     return () => {
       unsubscribe();
@@ -346,60 +379,41 @@ const WatchScreen: React.FC<{
     };
   }, [shareId, share.expiresAt, onClosed]);
 
-  // 在席の合図 (ホストの一覧で「視聴中」と出る)
+  // 在席の合図 (ホストの一覧で「視聴中」と出る)。タブを閉じたら即離席 (lastSeenAt: 0) を送る
   useEffect(() => {
     const beat = () =>
       void heartbeatRushShareViewer(shareId, viewerId).catch((err) =>
         console.warn('Failed to send viewer heartbeat:', err)
       );
-    const timer = setInterval(beat, HEARTBEAT_MS);
-    return () => clearInterval(timer);
-  }, [shareId, viewerId]);
+    const markOffline = () =>
+      void heartbeatRushShareViewer(shareId, viewerId, 0).catch(() => undefined);
 
-  /**
-   * 署名が切れる前に URL を取り直す。
-   * ⚠️ 差し替えると <video> は頭へ戻るので、位置と再生状態を戻す。細かいずれは同期が直す。
-   */
-  useEffect(() => {
-    const wait = Math.max(5000, urlExpiresAt - Date.now() - URL_REFRESH_MARGIN_MS);
-    const timer = setTimeout(async () => {
-      try {
-        const next = await refreshRushShareVideoUrl(shareId, password, viewerId);
-        const video = videoRef.current;
-        const resumeAt = video?.currentTime ?? 0;
-        const wasPlaying = video ? !video.paused : false;
-        setVideoUrl(next.videoUrl);
-        setUrlExpiresAt(next.expiresAt);
-        if (video) {
-          const restore = () => {
-            video.removeEventListener('loadedmetadata', restore);
-            video.currentTime = resumeAt;
-            if (wasPlaying) void video.play().catch(() => undefined);
-          };
-          video.addEventListener('loadedmetadata', restore);
-        }
-      } catch (err) {
-        console.error('Failed to refresh rush video url:', err);
-        if (isRushShareClosed(err)) onClosed(describeRushError(err));
-        else setUrlExpiresAt((prev) => prev + 60 * 1000); // 1 分後にもう一度試す
-      }
-    }, wait);
-    return () => clearTimeout(timer);
-  }, [shareId, password, viewerId, urlExpiresAt, onClosed]);
+    const timer = setInterval(beat, HEARTBEAT_MS);
+    window.addEventListener('pagehide', markOffline);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('pagehide', markOffline);
+      markOffline();
+    };
+  }, [shareId, viewerId]);
 
   // 操作類ごと全画面にするため、<video> ではなく枠を全画面にする
   const { isFullscreen, toggleFullscreen } = useFullscreen(containerRef);
 
   const state = follower.state;
-  const statusText = follower.error
-    ? follower.error
-    : !playbackId
-      ? '配信の準備中です'
-      : !state
-        ? '接続しています...'
-        : state.playing
-          ? '配信者の再生に合わせています'
-          : '配信者が一時停止中です';
+  const statusText = videoUrlState.error
+    ? videoUrlState.error
+    : follower.error
+      ? follower.error
+      : follower.isBuffering
+        ? '映像を読み込み中...'
+        : !playbackId
+          ? '配信の準備中です'
+          : !state
+            ? '接続しています...'
+            : state.playing
+              ? '配信者の再生に合わせています'
+              : '配信者が一時停止中です';
 
   return (
     <div
@@ -418,12 +432,32 @@ const WatchScreen: React.FC<{
           playsInline
           disablePictureInPicture
           controlsList="nodownload noplaybackrate"
+          onCanPlay={videoUrlState.handleVideoReady}
+          onError={videoUrlState.handleVideoError}
           onTimeUpdate={() => videoRef.current && setCurrentTime(videoRef.current.currentTime)}
           onSeeked={() => videoRef.current && setCurrentTime(videoRef.current.currentTime)}
           className="w-full h-full object-contain"
         />
       ) : (
         <p className="text-sm text-slate-500">映像はまだありません</p>
+      )}
+
+      {videoUrlState.error && (
+        <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+          <div className="max-w-sm w-full rounded-xl bg-slate-900 border border-red-500/40 p-4 text-center space-y-3 shadow-2xl">
+            <AlertTriangle className="w-7 h-7 text-amber-400 mx-auto" />
+            <p className="text-xs text-slate-200 leading-relaxed">{videoUrlState.error}</p>
+            {!videoUrlState.isRecovering && (
+              <button
+                onClick={videoUrlState.reload}
+                className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5 transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>映像を再読み込み</span>
+              </button>
+            )}
+          </div>
+        </div>
       )}
 
       {/* 配信者が指している場所 (赤いポインター) */}
@@ -478,7 +512,7 @@ const WatchScreen: React.FC<{
       {follower.needsGesture && (
         <button
           onClick={follower.unlock}
-          className="absolute inset-0 z-20 flex items-center justify-center bg-black/60"
+          className="absolute inset-0 z-40 flex items-center justify-center bg-black/60"
         >
           <span className="flex items-center gap-2 px-5 py-3 rounded-full bg-amber-500 text-slate-950 font-bold text-sm shadow-2xl">
             <Play className="w-5 h-5 fill-current" />

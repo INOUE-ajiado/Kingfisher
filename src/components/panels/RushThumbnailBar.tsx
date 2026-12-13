@@ -40,6 +40,8 @@ const RULER_EVERY_TILES = 2;
 interface RushThumbnailBarProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
   videoUrl: string | null;
+  /** 動画の同一性キー (署名付き URL が更新されても変わらない videoPath など)。省略時は videoUrl を使う */
+  videoKey?: string | null;
   /** ルームに保存済みのサムネイル (アップロード時に作った 14 枚)。切り出しが追いつくまでの仮の絵に使う */
   thumbnails?: string[];
   currentTime: number;
@@ -62,6 +64,7 @@ interface RushThumbnailBarProps {
  */
 export const RushThumbnailBar: React.FC<RushThumbnailBarProps> = ({
   videoUrl,
+  videoKey,
   thumbnails: storedThumbnails,
   currentTime,
   duration,
@@ -116,16 +119,42 @@ export const RushThumbnailBar: React.FC<RushThumbnailBarProps> = ({
     setScrollLeft(el.scrollLeft);
   }, [width]);
 
-  // 動画が変わったら切り出し役を作り直す
+  // 動画の実体 (videoKey) が変わったときだけ切り出し役を作り直す。
+  // 署名付き URL の更新だけならキャッシュを保ったまま src を差し替える。
+  const effectiveVideoKey = videoKey ?? videoUrl;
+  const latestVideoUrlRef = useRef(videoUrl);
+  latestVideoUrlRef.current = videoUrl;
+  const latestIsPlayingRef = useRef(isPlaying);
+  latestIsPlayingRef.current = isPlaying;
+
   useEffect(() => {
-    if (!videoUrl) return;
-    const sampler = new VideoFrameSampler(videoUrl, fps, () => setSamplerVersion((v) => v + 1));
+    const initialUrl = latestVideoUrlRef.current;
+    if (!effectiveVideoKey || !initialUrl) return;
+    const sampler = new VideoFrameSampler(initialUrl, fps, () => setSamplerVersion((v) => v + 1));
+    sampler.setPaused(latestIsPlayingRef.current);
     samplerRef.current = sampler;
     return () => {
       sampler.dispose();
       if (samplerRef.current === sampler) samplerRef.current = null;
     };
-  }, [videoUrl, fps]);
+  }, [effectiveVideoKey, fps]);
+
+  // 同じ動画で署名付き URL だけが変わった場合は、キャッシュを捨てずに裏 <video> の src を更新する
+  useEffect(() => {
+    if (!videoUrl) return;
+    if (samplerRef.current) {
+      samplerRef.current.updateSrc(videoUrl);
+    } else if (effectiveVideoKey) {
+      const sampler = new VideoFrameSampler(videoUrl, fps, () => setSamplerVersion((v) => v + 1));
+      sampler.setPaused(latestIsPlayingRef.current);
+      samplerRef.current = sampler;
+    }
+  }, [videoUrl, effectiveVideoKey, fps]);
+
+  // 本編再生中は裏のサムネイル切り出しを一時停止し、再生の帯域とデコード性能を守る
+  useEffect(() => {
+    samplerRef.current?.setPaused(isPlaying);
+  }, [isPlaying]);
 
   // 見えているタイル
   const tiles = useMemo<TimelineTile[]>(() => {
