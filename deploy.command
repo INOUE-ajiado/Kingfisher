@@ -82,14 +82,22 @@ from tkinter import messagebox, scrolledtext
 
 out_path, current_ver, suggested_ver = sys.argv[1], sys.argv[2], sys.argv[3]
 
+BG_WIN = "#f1f5f9"
+BG_INPUT = "#ffffff"
+FG_TEXT = "#0f172a"
+FG_SUB = "#475569"
+BORDER_COLOR = "#cbd5e1"
+ACCENT = "#2563eb"
+
 root = tk.Tk()
 root.title("Kingfisher 本番デプロイ")
-root.geometry("600x520")
+root.geometry("620x540")
 root.minsize(520, 440)
+root.configure(bg=BG_WIN)
 
 # 画面中央へ配置
 root.update_idletasks()
-w, h = 600, 520
+w, h = 620, 540
 x = (root.winfo_screenwidth() - w) // 2
 y = (root.winfo_screenheight() - h) // 2
 root.geometry(f"{w}x{h}+{x}+{y}")
@@ -112,13 +120,15 @@ except Exception:
     pass
 root.after(300, lambda: root.attributes("-topmost", False))
 
-container = tk.Frame(root, padx=18, pady=14)
+container = tk.Frame(root, padx=18, pady=14, bg=BG_WIN)
 container.pack(fill="both", expand=True)
 
 header = tk.Label(
     container,
     text="Kingfisher 本番デプロイ",
     font=("Hiragino Sans", 16, "bold"),
+    bg=BG_WIN,
+    fg=FG_TEXT,
     anchor="w",
 )
 header.pack(fill="x")
@@ -127,22 +137,40 @@ sub = tk.Label(
     container,
     text=f"現在のバージョン: v{current_ver}   /   デプロイ先: kingfisher-paint-2026",
     font=("Hiragino Sans", 11),
-    fg="#555555",
+    bg=BG_WIN,
+    fg=FG_SUB,
     anchor="w",
 )
 sub.pack(fill="x", pady=(2, 12))
 
 # バージョン入力欄
-ver_frame = tk.Frame(container)
+ver_frame = tk.Frame(container, bg=BG_WIN)
 ver_frame.pack(fill="x", pady=(0, 10))
 tk.Label(
     ver_frame,
     text="Ver（バージョン）:",
     font=("Hiragino Sans", 12, "bold"),
+    bg=BG_WIN,
+    fg=FG_TEXT,
 ).pack(side="left")
 
 ver_var = tk.StringVar(value=f"v{suggested_ver}")
-ver_entry = tk.Entry(ver_frame, textvariable=ver_var, font=("Menlo", 12), width=22)
+ver_entry = tk.Entry(
+    ver_frame,
+    textvariable=ver_var,
+    font=("Menlo", 12),
+    width=22,
+    bg=BG_INPUT,
+    fg=FG_TEXT,
+    insertbackground=FG_TEXT,
+    selectbackground=ACCENT,
+    selectforeground="#ffffff",
+    relief="solid",
+    bd=1,
+    highlightthickness=1,
+    highlightbackground=BORDER_COLOR,
+    highlightcolor=ACCENT,
+)
 ver_entry.pack(side="left", padx=(8, 0))
 
 # 修正内容入力欄
@@ -150,6 +178,8 @@ tk.Label(
     container,
     text="修正内容（要約をそのままコピペしてください）:",
     font=("Hiragino Sans", 12, "bold"),
+    bg=BG_WIN,
+    fg=FG_TEXT,
     anchor="w",
 ).pack(fill="x", pady=(0, 4))
 
@@ -159,41 +189,47 @@ notes_box = scrolledtext.ScrolledText(
     height=11,
     wrap="word",
     undo=True,
+    bg=BG_INPUT,
+    fg=FG_TEXT,
+    insertbackground=FG_TEXT,
+    selectbackground=ACCENT,
+    selectforeground="#ffffff",
+    relief="solid",
+    bd=1,
+    highlightthickness=1,
+    highlightbackground=BORDER_COLOR,
+    highlightcolor=ACCENT,
+    padx=8,
+    pady=6,
 )
 notes_box.pack(fill="both", expand=True)
 notes_box.focus_set()
 
 # 実行オプション
-opt_frame = tk.Frame(container)
+opt_frame = tk.Frame(container, bg=BG_WIN)
 opt_frame.pack(fill="x", pady=(10, 10))
 
 run_test_var = tk.BooleanVar(value=True)
 run_deploy_var = tk.BooleanVar(value=True)
 run_git_var = tk.BooleanVar(value=True)
 
-tk.Checkbutton(
-    opt_frame,
-    text="テスト・型チェック・ビルドを実行 (npm test / typecheck / build)",
-    variable=run_test_var,
-    font=("Hiragino Sans", 11),
-    anchor="w",
-).pack(fill="x")
-
-tk.Checkbutton(
-    opt_frame,
-    text="Firebase 本番デプロイ (Rules / Storage / Database / Functions / Hosting)",
-    variable=run_deploy_var,
-    font=("Hiragino Sans", 11),
-    anchor="w",
-).pack(fill="x")
-
-tk.Checkbutton(
-    opt_frame,
-    text="CHANGELOG 記録・Git コミット & GitHub へプッシュ (origin/main)",
-    variable=run_git_var,
-    font=("Hiragino Sans", 11),
-    anchor="w",
-).pack(fill="x")
+for text, var in [
+    ("テスト・型チェック・ビルドを実行 (npm test / typecheck / build)", run_test_var),
+    ("Firebase 本番デプロイ (Rules / Storage / Database / Functions / Hosting)", run_deploy_var),
+    ("CHANGELOG 記録・Git コミット & GitHub へプッシュ (origin/main)", run_git_var),
+]:
+    tk.Checkbutton(
+        opt_frame,
+        text=text,
+        variable=var,
+        font=("Hiragino Sans", 11),
+        bg=BG_WIN,
+        fg=FG_TEXT,
+        activebackground=BG_WIN,
+        activeforeground=FG_TEXT,
+        selectcolor=BG_INPUT,
+        anchor="w",
+    ).pack(fill="x")
 
 result = {"confirmed": False}
 
@@ -220,10 +256,16 @@ def on_cancel(event=None):
     result["confirmed"] = False
     root.destroy()
 
-btn_frame = tk.Frame(container)
+btn_frame = tk.Frame(container, bg=BG_WIN)
 btn_frame.pack(fill="x", pady=(4, 0))
 
-hint = tk.Label(btn_frame, text="⌘ + Enter でも実行できます", font=("Hiragino Sans", 10), fg="#777777")
+hint = tk.Label(
+    btn_frame,
+    text="⌘ + Enter でも実行できます",
+    font=("Hiragino Sans", 10),
+    bg=BG_WIN,
+    fg=FG_SUB,
+)
 hint.pack(side="left")
 
 exec_btn = tk.Button(

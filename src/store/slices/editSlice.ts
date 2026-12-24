@@ -4,6 +4,11 @@
 
 import { StateCreator } from 'zustand';
 import { convertWhiteToAlphaMatting } from '../../engine/paintAlgorithm';
+import {
+  createDefaultTgaLayerFilter,
+  getPresetFilterPatch,
+  normalizeHex,
+} from '../../engine/tgaLayers';
 import { PaintStore, EditSlice } from '../types';
 
 /**
@@ -87,11 +92,9 @@ export const createEditSlice: StateCreator<PaintStore, [], [], EditSlice> = (set
   },
 
   separateLineartLayersGlobal: () => {
-    const { addLayer } = get();
-    addLayer('LineArt_Black (黒線)');
-    addLayer('Trace_Red (赤トレス線)');
-    addLayer('Trace_Blue (青トレス線)');
-    alert('黒線・赤トレス線・青トレス線を独立レイヤーへ分離生成しました。');
+    const { applyTgaViewPreset, isRightSidebarOpen, toggleRightSidebarOpen } = get();
+    applyTgaViewPreset('lineartOnly');
+    if (!isRightSidebarOpen) toggleRightSidebarOpen();
   },
 
   convertWhiteToAlphaGlobal: () => {
@@ -136,4 +139,140 @@ export const createEditSlice: StateCreator<PaintStore, [], [], EditSlice> = (set
     set((state) => ({
       layers: state.layers.filter((l) => l.id !== id),
     })),
+
+  // --- Paintman TGA 仮想レイヤー分離表示 ---
+  tgaLayerFilter: createDefaultTgaLayerFilter(),
+
+  toggleTgaLayerVisible: (category) => {
+    set((state) => ({
+      tgaLayerFilter: {
+        ...state.tgaLayerFilter,
+        soloColor: null,
+        layerVisibility: {
+          ...state.tgaLayerFilter.layerVisibility,
+          [category]: !state.tgaLayerFilter.layerVisibility[category],
+        },
+      },
+    }));
+    get().triggerRender();
+  },
+
+  setTgaLayerOpacity: (category, opacity) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(opacity)));
+    set((state) => ({
+      tgaLayerFilter: {
+        ...state.tgaLayerFilter,
+        layerOpacity: {
+          ...state.tgaLayerFilter.layerOpacity,
+          [category]: clamped,
+        },
+      },
+    }));
+    get().triggerRender();
+  },
+
+  applyTgaViewPreset: (preset) => {
+    set((state) => ({
+      tgaLayerFilter: {
+        ...state.tgaLayerFilter,
+        ...getPresetFilterPatch(preset, state.tgaLayerFilter),
+      },
+    }));
+    get().triggerRender();
+  },
+
+  toggleTgaHiddenColor: (hex) => {
+    const norm = normalizeHex(hex);
+    set((state) => {
+      const exists = state.tgaLayerFilter.hiddenColors.includes(norm);
+      return {
+        tgaLayerFilter: {
+          ...state.tgaLayerFilter,
+          soloColor: null,
+          hiddenColors: exists
+            ? state.tgaLayerFilter.hiddenColors.filter((c) => c !== norm)
+            : [...state.tgaLayerFilter.hiddenColors, norm],
+        },
+      };
+    });
+    get().triggerRender();
+  },
+
+  setTgaSoloColor: (hex) => {
+    const norm = hex ? normalizeHex(hex) : null;
+    set((state) => ({
+      tgaLayerFilter: {
+        ...state.tgaLayerFilter,
+        soloColor: state.tgaLayerFilter.soloColor === norm ? null : norm,
+        highlightColor: null,
+      },
+    }));
+    get().triggerRender();
+  },
+
+  setTgaHighlightColor: (hex) => {
+    const norm = hex ? normalizeHex(hex) : null;
+    set((state) => ({
+      tgaLayerFilter: {
+        ...state.tgaLayerFilter,
+        highlightColor: state.tgaLayerFilter.highlightColor === norm ? null : norm,
+        soloColor: null,
+      },
+    }));
+    get().triggerRender();
+  },
+
+  setTgaColorCategoryOverride: (hex, category) => {
+    const norm = normalizeHex(hex);
+    set((state) => {
+      const nextOverrides = { ...state.tgaLayerFilter.colorOverrides };
+      if (category === null) {
+        delete nextOverrides[norm];
+      } else {
+        nextOverrides[norm] = category;
+      }
+      return {
+        tgaLayerFilter: {
+          ...state.tgaLayerFilter,
+          colorOverrides: nextOverrides,
+        },
+      };
+    });
+    get().triggerRender();
+  },
+
+  setTgaFillHiddenLineGaps: (enabled) => {
+    set((state) => ({
+      tgaLayerFilter: {
+        ...state.tgaLayerFilter,
+        fillHiddenLineGaps: enabled,
+      },
+    }));
+    get().triggerRender();
+  },
+
+  setTgaHighlightUnpaintedHoles: (enabled) => {
+    set((state) => ({
+      tgaLayerFilter: {
+        ...state.tgaLayerFilter,
+        highlightUnpaintedHoles: enabled,
+      },
+    }));
+    get().triggerRender();
+  },
+
+  setTgaBackgroundPreviewMode: (mode) => {
+    set((state) => ({
+      tgaLayerFilter: {
+        ...state.tgaLayerFilter,
+        backgroundPreviewMode: mode,
+      },
+    }));
+    get().triggerRender();
+  },
+
+  resetTgaLayerFilter: () => {
+    set({ tgaLayerFilter: createDefaultTgaLayerFilter() });
+    get().triggerRender();
+  },
 });

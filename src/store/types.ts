@@ -7,6 +7,13 @@
  */
 
 import { TGAImage } from '../engine/tga';
+import {
+  TgaBackgroundPreviewMode,
+  TgaLayerCategory,
+  TgaLayerFilterState,
+  TgaOpaqueCategory,
+  TgaViewPreset,
+} from '../engine/tgaLayers';
 import { PegHole, PegReference } from '../engine/pegStabilizer';
 import { RenamePlanItem } from '../engine/renamePlan';
 import { RotateDirection } from '../engine/rotateImage';
@@ -907,6 +914,19 @@ export interface EditSlice {
   setLayerOpacity: (id: string, opacity: number) => void
   addLayer: (name: string) => void
   deleteLayer: (id: string) => void;
+  // --- Paintman TGA 仮想レイヤー分離表示 ---
+  tgaLayerFilter: TgaLayerFilterState;
+  toggleTgaLayerVisible: (category: TgaLayerCategory) => void;
+  setTgaLayerOpacity: (category: TgaLayerCategory, opacity: number) => void;
+  applyTgaViewPreset: (preset: TgaViewPreset) => void;
+  toggleTgaHiddenColor: (hex: string) => void;
+  setTgaSoloColor: (hex: string | null) => void;
+  setTgaHighlightColor: (hex: string | null) => void;
+  setTgaColorCategoryOverride: (hex: string, category: TgaOpaqueCategory | null) => void;
+  setTgaFillHiddenLineGaps: (enabled: boolean) => void;
+  setTgaHighlightUnpaintedHoles: (enabled: boolean) => void;
+  setTgaBackgroundPreviewMode: (mode: TgaBackgroundPreviewMode) => void;
+  resetTgaLayerFilter: () => void;
 }
 
 /** ライトテーブル (オニオンスキン) の設定と重ね合わせ素材 */

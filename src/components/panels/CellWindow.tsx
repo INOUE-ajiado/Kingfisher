@@ -11,6 +11,7 @@ import {
   sampleColorAt,
 } from '../../engine/paintAlgorithm';
 import { cloneTGAImage, createCheckerPattern } from '../../engine/imageDecode';
+import { applyTgaLayerFilter, isTgaFilterDefault, UnpaintedHole } from '../../engine/tgaLayers';
 import { FolderOpen, Loader2, FileCode } from 'lucide-react';
 import { useFloatingWindow } from '../../hooks/useFloatingWindow';
 import { useFrameLoader, useCellPrefetch, useOnionSkinFrames } from '../../hooks/useFrameLoader';
@@ -102,6 +103,9 @@ export const CellWindow: React.FC = () => {
     canvasCustomBgColor,
     isPsdLoading,
     psdLoadingFileName,
+    psdLayers,
+    tgaLayerFilter,
+    shadowPalette,
     isAuthenticated,
   } = usePaintStore(
     useShallow((s) => ({
@@ -164,6 +168,9 @@ export const CellWindow: React.FC = () => {
         canvasCustomBgColor: s.canvasCustomBgColor,
         isPsdLoading: s.isPsdLoading,
         psdLoadingFileName: s.psdLoadingFileName,
+        psdLayers: s.psdLayers,
+        tgaLayerFilter: s.tgaLayerFilter,
+        shadowPalette: s.palettes.shadow,
         isAuthenticated: s.isAuthenticated,
     }))
   );
@@ -605,18 +612,39 @@ export const CellWindow: React.FC = () => {
       canvas.width = targetImg.width;
       canvas.height = targetImg.height;
 
-      // 透過表現用チェッカーボード
+      // 透過表現用チェッカーボード / Paintman 背景プレビュー
+      const isPsdMode = Boolean(psdLayers && psdLayers.length > 0);
+      const bgMode = !isPsdMode ? tgaLayerFilter.backgroundPreviewMode : 'inherit';
+      const bgVisible = isPsdMode ? true : tgaLayerFilter.layerVisibility.background;
+      const bgAlpha = isPsdMode ? 1 : Math.max(0, Math.min(100, tgaLayerFilter.layerOpacity.background)) / 100;
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
       if (showUnpaintedFlash) {
         ctx.fillStyle = '#FF007F';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
-      } else {
-        const pattern = createCheckerPattern(ctx, 10);
-        if (pattern) {
-          ctx.fillStyle = pattern;
+      } else if (bgVisible && bgAlpha > 0) {
+        ctx.save();
+        ctx.globalAlpha = bgAlpha;
+        if (bgMode === 'white') {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        } else if (bgMode === 'black') {
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        } else if (bgMode === 'pink') {
+          ctx.fillStyle = '#FF007F';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        } else if (bgMode === 'green') {
+          ctx.fillStyle = '#00C853';
           ctx.fillRect(0, 0, canvas.width, canvas.height);
         } else {
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          const pattern = createCheckerPattern(ctx, 10);
+          if (pattern) {
+            ctx.fillStyle = pattern;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+          }
         }
+        ctx.restore();
       }
 
       // 1. Draw Onion Skin Layers (オニオンスキン: 前後フレーム透過 & カラーコーディング)
@@ -673,12 +701,37 @@ export const CellWindow: React.FC = () => {
         }
       }
 
-      // 2. Draw Target Image (スタビライザー アフィン変換適用)
-      const tempCanvas = toScratchCanvas(targetImg);
+      // 2. Draw Target Image (Paintman TGA 分離フィルタ非破壊適用 + スタビライザー アフィン変換)
+      let displayImg = targetImg;
+      let unpaintedHoles: UnpaintedHole[] = [];
+      if (!isPsdMode && !isTgaFilterDefault(tgaLayerFilter)) {
+        const filtered = applyTgaLayerFilter(targetImg, tgaLayerFilter, {
+          shadowHexes: shadowPalette.map((p) => p.color.hex),
+        });
+        displayImg = { width: targetImg.width, height: targetImg.height, data: filtered.data };
+        unpaintedHoles = filtered.holes;
+      }
+
+      const tempCanvas = toScratchCanvas(displayImg);
       if (tempCanvas) {
         ctx.save();
         applyPegTransform(ctx, canvas);
         ctx.drawImage(tempCanvas, 0, 0);
+
+        // Paintman 塗り残し (閉領域ピンホール) ターゲットマーカー
+        if (unpaintedHoles.length > 0) {
+          for (const hole of unpaintedHoles) {
+            const radius = Math.max(8, Math.ceil(Math.max(hole.maxX - hole.minX, hole.maxY - hole.minY) / 2) + 4);
+            ctx.beginPath();
+            ctx.arc(hole.cx + 0.5, hole.cy + 0.5, radius, 0, Math.PI * 2);
+            ctx.strokeStyle = '#FFFFFF';
+            ctx.lineWidth = 3;
+            ctx.stroke();
+            ctx.strokeStyle = '#FF0060';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          }
+        }
         ctx.restore();
       }
 
@@ -773,6 +826,9 @@ export const CellWindow: React.FC = () => {
       lassoPoints,
       lassoView,
       pegStabilizer,
+      psdLayers,
+      tgaLayerFilter,
+      shadowPalette,
       toScratchCanvas,
       applyPegTransform,
     ]
