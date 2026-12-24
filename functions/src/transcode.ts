@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { getStorage } from 'firebase-admin/storage';
 import { HttpsError } from 'firebase-functions/v2/https';
-import ffmpegPath from 'ffmpeg-static';
+import ffmpegStaticImport from 'ffmpeg-static';
 import { db, TRANSCODE_JOBS } from './lib';
 
 /**
@@ -237,14 +238,47 @@ async function extractThumbnailsFromMp4(
   }
 }
 
+/**
+ * ffmpeg-static は CommonJS で文字列を直接 module.exports する。
+ * CJS / ESM どちらの読み込み形態でも確実に実行パスを取り出せるよう防御的に解決する。
+ */
+export function resolveFfmpegBinaryPath(): string | null {
+  const raw: unknown = ffmpegStaticImport;
+  if (typeof raw === 'string' && raw.trim()) return raw;
+  if (raw && typeof raw === 'object' && 'default' in raw) {
+    const def = (raw as { default?: unknown }).default;
+    if (typeof def === 'string' && def.trim()) return def;
+  }
+  const envBin = process.env.FFMPEG_BIN?.trim();
+  if (envBin) return envBin;
+  return null;
+}
+
 export async function transcodeRushVideoFile(params: {
   roomId: string;
   sourcePath: string;
   originalName?: string;
   jobId: string | null;
 }): Promise<TranscodeResult> {
-  if (!ffmpegPath) {
-    throw new HttpsError('internal', 'サーバー側の FFmpeg が利用できません');
+  const ffmpegBin = resolveFfmpegBinaryPath();
+  if (!ffmpegBin) {
+    console.error('transcodeRushVideo: FFmpeg binary path could not be resolved', {
+      importedType: typeof ffmpegStaticImport,
+      platform: process.platform,
+      arch: process.arch,
+    });
+    throw new HttpsError('internal', 'サーバー側の FFmpeg パスを解決できませんでした');
+  }
+  try {
+    await fs.access(ffmpegBin, fsConstants.X_OK);
+  } catch (err) {
+    console.error('transcodeRushVideo: FFmpeg binary is not executable', {
+      ffmpegBin,
+      platform: process.platform,
+      arch: process.arch,
+      err,
+    });
+    throw new HttpsError('internal', `サーバー側の FFmpeg を実行できません (${path.basename(ffmpegBin)})`);
   }
   const { roomId, sourcePath, originalName, jobId } = params;
   if (!sourcePath.startsWith(`rushVideos/${roomId}/`)) {
@@ -286,7 +320,7 @@ export async function transcodeRushVideoFile(params: {
     });
 
     const { durationSec } = await runFfmpegTranscode({
-      bin: ffmpegPath,
+      bin: ffmpegBin,
       inputUrl,
       outputPath: localOut,
       onProgress: (pct) => {
@@ -320,7 +354,7 @@ export async function transcodeRushVideoFile(params: {
       progress: 94,
     });
 
-    const thumbnails = await extractThumbnailsFromMp4(ffmpegPath, localOut, durationSec, workDir);
+    const thumbnails = await extractThumbnailsFromMp4(ffmpegBin, localOut, durationSec, workDir);
     const { outputFileName, displayName } = buildTranscodedFileNames(sourcePath, originalName);
     const outputPath = `rushVideos/${roomId}/${outputFileName}`;
 

@@ -4,6 +4,7 @@
     "target": "es2022",
     "lib": ["es2022"],
     "moduleResolution": "node",
+    "esModuleInterop": true,
     "outDir": "lib",
     "rootDir": "src",
     "sourceMap": true,
