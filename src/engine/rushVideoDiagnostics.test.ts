@@ -2,7 +2,9 @@ import { describe, it, expect } from 'vitest';
 import {
   describeVideoMediaError,
   formatBytes,
+  isRushVideoFile,
   MAX_RUSH_VIDEO_BYTES,
+  pickDroppedRushVideoFile,
   validateRushVideoFile,
 } from './rushVideoDiagnostics';
 
@@ -48,5 +50,18 @@ describe('ラッシュ動画ファイルの事前チェック', () => {
   it('バイト数を読みやすく整形する', () => {
     expect(formatBytes(1024 * 1024 * 12.5)).toBe('12.5 MB');
     expect(formatBytes(2 * 1024 ** 3)).toBe('2.00 GB');
+  });
+
+  it('D&D されたファイル一覧から大文字 .MOV を含む映像ファイルを検出する', () => {
+    expect(isRushVideoFile({ name: 'CUT001.MOV', type: '' })).toBe(true);
+    expect(isRushVideoFile({ name: 'notes.txt', type: 'text/plain' })).toBe(false);
+
+    const picked = pickDroppedRushVideoFile([
+      { name: 'memo.txt', type: 'text/plain' },
+      { name: 'EP01_RUSH.MOV', type: '' },
+      { name: 'backup.mp4', type: 'video/mp4' },
+    ]);
+    expect(picked?.name).toBe('EP01_RUSH.MOV');
+    expect(pickDroppedRushVideoFile([{ name: 'image.tga', type: '' }])).toBeNull();
   });
 });

@@ -135,6 +135,7 @@ export const App: React.FC = () => {
     !!e.dataTransfer && Array.prototype.includes.call(e.dataTransfer.types, 'Files');
 
   const handleRootDragOver = (e: React.DragEvent) => {
+    if (usePaintStore.getState().isAuthModalOpen) return;
     if (isPaneDrag(e.dataTransfer) || !isFileDrag(e)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
@@ -148,6 +149,7 @@ export const App: React.FC = () => {
   };
 
   const handleRootDrop = async (e: React.DragEvent) => {
+    if (usePaintStore.getState().isAuthModalOpen) return;
     if (isPaneDrag(e.dataTransfer) || !isFileDrag(e)) return;
     e.preventDefault();
     setIsRootDragOver(false);

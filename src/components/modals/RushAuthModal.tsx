@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Lock,
@@ -39,6 +39,7 @@ import { describeRushError } from '../../engine/rushErrors';
 import { generateThumbnailsFromFile } from '../../engine/rushThumbnails';
 import {
   formatBytes,
+  pickDroppedRushVideoFile,
   probeLocalVideoFile,
   RushVideoCheckResult,
   RushVideoProbeMetadata,
@@ -78,6 +79,8 @@ export const RushAuthModal: React.FC = () => {
   const [uploadStage, setUploadStage] = useState<'upload' | 'transcode' | 'finalize'>('upload');
   const [uploadStageLabel, setUploadStageLabel] = useState('');
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
   const [isJoining, setIsJoining] = useState(false);
   const [roomsError, setRoomsError] = useState('');
 
@@ -364,9 +367,81 @@ export const RushAuthModal: React.FC = () => {
     setErrorMsg('');
   };
 
+  // モーダル全体へのドラッグ＆ドロップ受け取り (App.tsx 側のロール D&D へ抜けないよう確実に捕捉)
+  const hasFileDrag = (e: React.DragEvent) => Array.from(e.dataTransfer?.types || []).includes('Files');
+
+  const handleModalDragEnter = (e: React.DragEvent) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    if (isAjiadoUser && !isUploading && !deletingRoom) {
+      setIsDragOver(true);
+    }
+  };
+
+  const handleModalDragOver = (e: React.DragEvent) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = isAjiadoUser && !isUploading && !deletingRoom ? 'copy' : 'none';
+    if (isAjiadoUser && !isUploading && !deletingRoom && !isDragOver) {
+      setIsDragOver(true);
+    }
+  };
+
+  const handleModalDragLeave = (e: React.DragEvent) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragOver(false);
+    }
+  };
+
+  const handleModalDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDragOver(false);
+
+    if (!isAjiadoUser || isUploading || deletingRoom) return;
+
+    const picked = pickDroppedRushVideoFile(e.dataTransfer?.files);
+    if (!picked) {
+      setMode('create');
+      setErrorMsg('映像ファイル (.mov / .mp4 / .webm 等) をドロップしてください');
+      return;
+    }
+
+    setErrorMsg('');
+    setMode('create');
+    setSelectedFile(picked);
+  };
+
   return (
-    <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-200 select-none">
-      <div className="w-full max-w-lg bg-slate-900 border border-amber-500/30 rounded-xl shadow-2xl overflow-hidden text-slate-100 flex flex-col max-h-[85vh]">
+    <div
+      onDragEnter={handleModalDragEnter}
+      onDragOver={handleModalDragOver}
+      onDragLeave={handleModalDragLeave}
+      onDrop={handleModalDrop}
+      className="fixed inset-0 z-[200] flex items-center justify-center bg-black/80 backdrop-blur-md p-4 animate-in fade-in duration-200 select-none"
+    >
+      <div
+        className={`relative w-full max-w-lg bg-slate-900 rounded-xl shadow-2xl overflow-hidden text-slate-100 flex flex-col max-h-[85vh] border-2 transition-colors ${
+          isDragOver ? 'border-amber-400 ring-4 ring-amber-400/20' : 'border-amber-500/30'
+        }`}
+      >
+        {isDragOver && (
+          <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center bg-slate-950/85 backdrop-blur-sm border-2 border-dashed border-amber-400 rounded-xl p-6 text-center">
+            <UploadCloud className="w-12 h-12 text-amber-400 mb-2 animate-bounce" />
+            <p className="text-sm font-bold text-amber-300">ここに映像ファイルをドロップ</p>
+            <p className="text-[11px] text-slate-300 mt-1">
+              MOV (ProRes) / MP4 / WebM 対応（最大 5GB・自動 HD MP4 変換可）
+            </p>
+          </div>
+        )}
         {/* ヘッダー */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-white/10 bg-slate-950/60">
           <div className="flex items-center gap-2 text-amber-400 font-bold text-base">
@@ -572,7 +647,13 @@ export const RushAuthModal: React.FC = () => {
 
                 <div>
                   <label className="block text-slate-300 font-bold mb-1">再生映像ファイル (クラウドストリーミング用)</label>
-                  <div className="relative border-2 border-dashed border-white/20 rounded-lg p-4 bg-slate-950/40 text-center hover:border-amber-400/50 transition-colors cursor-pointer">
+                  <div
+                    className={`relative border-2 border-dashed rounded-lg p-4 text-center transition-colors cursor-pointer ${
+                      isDragOver
+                        ? 'border-amber-400 bg-amber-500/15'
+                        : 'border-white/20 bg-slate-950/40 hover:border-amber-400/50'
+                    }`}
+                  >
                     <input
                       type="file"
                       accept="video/*,.mp4,.mov,.webm,.m4v,.mkv,.avi,.mxf"

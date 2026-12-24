@@ -33,6 +33,25 @@ export interface RushVideoCheckResult {
 }
 
 const RISKY_CONTAINERS = new Set(['mov', 'mkv', 'avi', 'mxf', 'wmv', 'flv']);
+const SUPPORTED_VIDEO_EXTENSIONS = new Set(['mp4', 'mov', 'webm', 'm4v', 'mkv', 'avi', 'mxf', 'wmv', 'flv']);
+
+/** ファイル名または MIME タイプからラッシュ対応の映像ファイルか判定する */
+export function isRushVideoFile(file: { name: string; type?: string }): boolean {
+  if (file.type && file.type.toLowerCase().startsWith('video/')) return true;
+  const ext = file.name.toLowerCase().split('.').pop() || '';
+  return SUPPORTED_VIDEO_EXTENSIONS.has(ext);
+}
+
+/** ドロップされたファイル群から最初に見つかった映像ファイルを返す */
+export function pickDroppedRushVideoFile<T extends { name: string; type?: string }>(
+  files: ArrayLike<T> | Iterable<T> | null | undefined
+): T | null {
+  if (!files) return null;
+  for (const f of Array.from(files)) {
+    if (isRushVideoFile(f)) return f;
+  }
+  return null;
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
