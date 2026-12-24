@@ -117,11 +117,11 @@ function runFfmpegTranscode(params: {
       '-level',
       '4.1',
       '-crf',
-      '20',
+      '22',
       '-maxrate',
-      '10M',
+      '8M',
       '-bufsize',
-      '20M',
+      '16M',
       '-vf',
       "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
       '-pix_fmt',
@@ -260,9 +260,11 @@ export async function transcodeRushVideoFile(params: {
 
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rush_tc_'));
   const localOut = path.join(workDir, 'output_hd.mp4');
+  const startedAt = Date.now();
   let lastReportAt = 0;
 
   try {
+    console.log('transcodeRushVideo start:', { roomId, sourcePath, originalName, jobId });
     await writeJobProgress(jobId, {
       roomId,
       status: 'preparing',
@@ -304,6 +306,13 @@ export async function transcodeRushVideoFile(params: {
     if (stat.size <= 0) {
       throw new HttpsError('internal', '変換後の動画ファイルが空でした');
     }
+    console.log('transcodeRushVideo encoded:', {
+      roomId,
+      jobId,
+      durationSec,
+      outputMB: Math.round((stat.size / (1024 * 1024)) * 10) / 10,
+      elapsedSec: Math.round((Date.now() - startedAt) / 1000),
+    });
 
     await writeJobProgress(jobId, {
       status: 'uploading',
@@ -345,6 +354,7 @@ export async function transcodeRushVideoFile(params: {
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    console.error('transcodeRushVideo failed:', { roomId, sourcePath, jobId, message, err });
     await writeJobProgress(jobId, {
       status: 'error',
       stage: '変換に失敗しました',

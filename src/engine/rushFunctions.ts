@@ -25,12 +25,14 @@ export interface JoinShareResult extends SignedVideo {
 /** 関数から返る失敗を、画面に出せる言葉へ直す */
 export function describeFunctionError(err: unknown): string {
   const e = err as FunctionsError;
-  if (e?.message) {
-    // HttpsError のメッセージはこちらで日本語にしてある
-    if (e.code === 'functions/unavailable' || e.code === 'functions/internal') {
-      return '配信サーバーに接続できません。時間をおいてお試しください。';
+  const msg = typeof e?.message === 'string' ? e.message.trim() : '';
+  if (msg) {
+    const isGeneric = /^(internal|unavailable|unknown|deadline-exceeded)$/i.test(msg);
+    // サーバーが具体的な日本語メッセージを返していればそのまま表示し、汎用英語コードだけ分かりやすく言い換える
+    if ((e.code === 'functions/unavailable' || e.code === 'functions/internal') && isGeneric) {
+      return '配信サーバーの処理中にエラーが発生しました（一時的な接続断またはメモリ上限超過の可能性があります）。時間をおいて再度お試しください。';
     }
-    return e.message;
+    return msg;
   }
   return '通信に失敗しました。時間をおいてお試しください。';
 }

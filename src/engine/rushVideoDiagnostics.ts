@@ -8,8 +8,8 @@
 
 /** storage.rules と同じ上限 (5GB まで) */
 export const MAX_RUSH_VIDEO_BYTES = 5 * 1024 * 1024 * 1024;
-/** 社外回線などでバッファリングが起きやすくなるビットレート目安 (15 Mbps) */
-export const HIGH_BITRATE_WARN_BPS = 15_000_000;
+/** 社外回線などでバッファリングが起きやすくなるビットレート目安 (20 Mbps) */
+export const HIGH_BITRATE_WARN_BPS = 20_000_000;
 
 export interface RushVideoProbeMetadata {
   width?: number;
@@ -74,11 +74,21 @@ export function validateRushVideoFile(
   }
 
   const ext = file.name.toLowerCase().split('.').pop() || '';
-  if (RISKY_CONTAINERS.has(ext)) {
-    transcodeReasons.push(`.${ext} 形式 (ProRes / HEVC 等の互換性確保)`);
-    warnings.push(
-      `.${ext} 形式（ProRes / HEVC 等を含む）はそのままでは Windows / Chrome で再生できない場合があります。「自動 HD MP4 変換」をオンにすると全環境で再生できる形式へ自動変換されます。`
-    );
+  const isRiskyContainer = RISKY_CONTAINERS.has(ext);
+  const browserPlayable = metadata?.playable === true && (metadata.width ?? 0) > 0 && (metadata.height ?? 0) > 0;
+
+  if (isRiskyContainer) {
+    if (browserPlayable) {
+      // H.264 の .mov などブラウザで直接再生できる場合は自動変換を強制オンにしない
+      warnings.push(
+        `.${ext} 形式ですが、このブラウザで直接再生できる形式（H.264 等）です。そのまま高速アップロードできます（他環境での互換性や容量削減が必要な場合のみ自動変換をオンにしてください）。`
+      );
+    } else {
+      transcodeReasons.push(`.${ext} 形式 (ProRes / HEVC 等の互換性確保)`);
+      warnings.push(
+        `.${ext} 形式（ProRes / HEVC 等を含む）はそのままでは Windows / Chrome で再生できない場合があります。「自動 HD MP4 変換」をオンにすると全環境で再生できる形式へ自動変換されます。`
+      );
+    }
   }
 
   if (metadata) {
@@ -97,7 +107,7 @@ export function validateRushVideoFile(
       const mbps = (estimatedBitrateBps / 1_000_000).toFixed(1);
       transcodeReasons.push(`高ビットレート (約 ${mbps} Mbps)`);
       warnings.push(
-        `ビットレートが高めです（約 ${mbps} Mbps）。「自動 HD MP4 変換」を使うと配信向けの 8〜10 Mbps 程度へ最適化され、社外回線でも途切れにくくなります。`
+        `ビットレートが高めです（約 ${mbps} Mbps）。「自動 HD MP4 変換」を使うと配信向けの 8 Mbps 程度へ最適化され、社外回線でも途切れにくくなります。`
       );
     }
   }

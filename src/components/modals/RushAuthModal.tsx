@@ -217,9 +217,11 @@ export const RushAuthModal: React.FC = () => {
           setUploadProgress(0);
 
           const jobId = `tc_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+          let lastJobError: string | null = null;
           const stopJobWatch = subscribeRushTranscodeJob(jobId, (job) => {
             if (job.stage) setUploadStageLabel(job.stage);
             if (typeof job.progress === 'number') setUploadProgress(job.progress);
+            if (job.error) lastJobError = job.error;
           });
           try {
             const transcoded = await transcodeRushVideo({
@@ -230,6 +232,11 @@ export const RushAuthModal: React.FC = () => {
             });
             uploaded = { path: transcoded.path, name: transcoded.name };
             thumbnails = transcoded.thumbnails;
+          } catch (tcErr) {
+            if (lastJobError) {
+              throw new Error(`自動変換エラー: ${lastJobError}`);
+            }
+            throw tcErr;
           } finally {
             stopJobWatch();
           }
