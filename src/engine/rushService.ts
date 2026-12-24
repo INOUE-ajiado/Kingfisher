@@ -58,6 +58,7 @@ const DELETE_LOGS = 'rushRoomDeleteLogs';
 const PLAYBACK = 'rushPlayback';
 const PARTICIPANTS = 'participants';
 const SHARES = 'rushShares';
+const TRANSCODE_JOBS = 'rushTranscodeJobs';
 
 /** 以前 localStorage に置いていたルーム一覧の控え (合言葉が平文で入っていた) */
 const LEGACY_LOCAL_CACHE_KEY = 'kingfisher_rush_rooms_cache_v1';
@@ -171,6 +172,34 @@ export async function uploadRushVideoToStorage(
       }
     );
   });
+}
+
+export interface RushTranscodeJobDoc {
+  status: 'preparing' | 'transcoding' | 'uploading' | 'done' | 'error';
+  stage?: string;
+  progress?: number;
+  error?: string;
+}
+
+/** サーバー側自動変換ジョブの進捗をリアルタイム購読する */
+export function subscribeRushTranscodeJob(
+  jobId: string,
+  onUpdate: (job: RushTranscodeJobDoc) => void
+): () => void {
+  return onSnapshot(
+    doc(db, TRANSCODE_JOBS, jobId),
+    (snap) => {
+      if (!snap.exists()) return;
+      const d = snap.data();
+      onUpdate({
+        status: d.status ?? 'preparing',
+        stage: typeof d.stage === 'string' ? d.stage : undefined,
+        progress: typeof d.progress === 'number' ? d.progress : undefined,
+        error: typeof d.error === 'string' ? d.error : undefined,
+      });
+    },
+    (err) => console.warn('Failed to watch rush transcode job:', err)
+  );
 }
 
 /**

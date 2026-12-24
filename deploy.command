@@ -181,7 +181,7 @@ tk.Checkbutton(
 
 tk.Checkbutton(
     opt_frame,
-    text="Firebase 本番デプロイ (Realtime Database / Cloud Functions / Hosting)",
+    text="Firebase 本番デプロイ (Rules / Storage / Database / Functions / Hosting)",
     variable=run_deploy_var,
     font=("Hiragino Sans", 11),
     anchor="w",
@@ -338,8 +338,8 @@ if [ "$RUN_DEPLOY" = "1" ]; then
     npx -y firebase-tools login
   fi
 
-  echo "  -> Realtime Database ルールをデプロイ..."
-  npx -y firebase-tools deploy --only database --project "$PROJECT_ID"
+  echo "  -> Firestore / Storage / Realtime Database ルールをデプロイ..."
+  npx -y firebase-tools deploy --only firestore:rules,storage,database --project "$PROJECT_ID"
 
   echo "  -> Cloud Functions をデプロイ..."
   npx -y firebase-tools deploy --only functions --force --project "$PROJECT_ID"

@@ -157,6 +157,12 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // 動画の自動変換ジョブ進捗。サーバー (Cloud Functions) だけが書き、社内ユーザーが読む
+    match /rushTranscodeJobs/{jobId} {
+      allow read: if isStaff();
+      allow write: if false;
+    }
+
     // 削除の記録。書き込むだけで、画面からは読まない
     match /rushRoomDeleteLogs/{logId} {
       allow create: if isStaff() && request.resource.data.deletedByEmail == myEmail();

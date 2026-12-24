@@ -52,6 +52,9 @@ export function guessVideoContentType(fileName: string, fileType: string): strin
   if (ext === 'mov') return 'video/quicktime';
   if (ext === 'webm') return 'video/webm';
   if (ext === 'm4v') return 'video/x-m4v';
+  if (ext === 'mkv') return 'video/x-matroska';
+  if (ext === 'avi') return 'video/x-msvideo';
+  if (ext === 'mxf') return 'video/mxf';
   return 'video/mp4';
 }
 

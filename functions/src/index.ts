@@ -3,6 +3,7 @@ import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { setGlobalOptions } from 'firebase-functions/v2';
 import { getStorage } from 'firebase-admin/storage';
 import { DEFAULT_MIN_AGE_MS, sweepRushVideos } from './sweep';
+import { transcodeRushVideoFile } from './transcode';
 import {
   ACCESS,
   db,
@@ -119,6 +120,34 @@ export const sealRushVideo = onCall(async (request) => {
   if (!sealed) throw new HttpsError('internal', 'ダウンロードトークンを消せませんでした');
   return { sealed: true };
 });
+
+/**
+ * 最大 5GB の ProRes .mov 等をサーバー側で配信用 HD MP4 (H.264 + AAC / faststart) へ自動変換する。
+ * 変換後は元の巨大ファイルを削除し、封印済みの MP4 パスとサムネイルを返す。
+ */
+export const transcodeRushVideo = onCall(
+  {
+    region: 'asia-northeast1',
+    memory: '4GiB',
+    cpu: 4,
+    timeoutSeconds: 1800,
+    concurrency: 1,
+    maxInstances: 5,
+  },
+  async (request) => {
+    requireStaff(request);
+    const roomId = requireString(request.data?.roomId, 'ルーム ID', 64).toUpperCase();
+    const sourcePath = requireString(request.data?.sourcePath, '変換元動画のパス', 512);
+    const originalName =
+      typeof request.data?.originalName === 'string' ? request.data.originalName.slice(0, 200) : undefined;
+    const jobId =
+      typeof request.data?.jobId === 'string' && /^[A-Za-z0-9_-]{8,80}$/.test(request.data.jobId)
+        ? request.data.jobId
+        : null;
+
+    return await transcodeRushVideoFile({ roomId, sourcePath, originalName, jobId });
+  }
+);
 
 /**
  * どこからも参照されていない動画を、毎日片づける。

@@ -76,3 +76,27 @@ export async function sealRushVideo(videoPath: string): Promise<void> {
   const call = httpsCallable<{ videoPath: string }, { sealed: boolean }>(functions, 'sealRushVideo');
   await call({ videoPath });
 }
+
+export interface TranscodeRushVideoResult {
+  path: string;
+  name: string;
+  thumbnails: string[];
+  outputBytes: number;
+}
+
+/**
+ * アップロード済みの ProRes .mov 等をサーバー側で配信用 HD MP4 (H.264) へ自動変換する。
+ * 最大 30 分タイムアウトで呼び出し、途中進捗は Firestore の rushTranscodeJobs/{jobId} から受け取る。
+ */
+export async function transcodeRushVideo(params: {
+  roomId: string;
+  sourcePath: string;
+  originalName: string;
+  jobId: string;
+}): Promise<TranscodeRushVideoResult> {
+  const call = httpsCallable<
+    { roomId: string; sourcePath: string; originalName: string; jobId: string },
+    TranscodeRushVideoResult
+  >(functions, 'transcodeRushVideo', { timeout: 30 * 60 * 1000 });
+  return (await call(params)).data;
+}

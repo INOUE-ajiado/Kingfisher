@@ -22,6 +22,7 @@ import { isAjiadoDomain } from '../../engine/firebase';
 import {
   createRushRoomInDB,
   subscribeRushRooms,
+  subscribeRushTranscodeJob,
   checkRoomNameExistsInDB,
   deleteRushRoomInDB,
   deleteRushVideoInStorage,
@@ -32,6 +33,7 @@ import {
   RushRoomDoc,
   UploadedRushVideo,
 } from '../../engine/rushService';
+import { transcodeRushVideo } from '../../engine/rushFunctions';
 import { hasOperatorPrivilege, normalizeRoomId, readRoomIdFromSearch } from '../../engine/rushAccess';
 import { describeRushError } from '../../engine/rushErrors';
 import { generateThumbnailsFromFile } from '../../engine/rushThumbnails';
@@ -69,9 +71,12 @@ export const RushAuthModal: React.FC = () => {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [videoMeta, setVideoMeta] = useState<RushVideoProbeMetadata | null>(null);
   const [videoCheck, setVideoCheck] = useState<RushVideoCheckResult | null>(null);
+  const [autoTranscode, setAutoTranscode] = useState(false);
   const [isProbingVideo, setIsProbingVideo] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadStage, setUploadStage] = useState<'upload' | 'transcode' | 'finalize'>('upload');
+  const [uploadStageLabel, setUploadStageLabel] = useState('');
   const [uploadProgress, setUploadProgress] = useState(0);
   const [isJoining, setIsJoining] = useState(false);
   const [roomsError, setRoomsError] = useState('');
@@ -129,17 +134,22 @@ export const RushAuthModal: React.FC = () => {
     if (!selectedFile) {
       setVideoMeta(null);
       setVideoCheck(null);
+      setAutoTranscode(false);
       setIsProbingVideo(false);
       return;
     }
     let cancelled = false;
-    setVideoCheck(validateRushVideoFile(selectedFile));
+    const initialCheck = validateRushVideoFile(selectedFile);
+    setVideoCheck(initialCheck);
+    setAutoTranscode(initialCheck.recommendTranscode);
     setVideoMeta(null);
     setIsProbingVideo(true);
     void probeLocalVideoFile(selectedFile).then((meta) => {
       if (cancelled) return;
+      const probedCheck = validateRushVideoFile(selectedFile, meta);
       setVideoMeta(meta);
-      setVideoCheck(validateRushVideoFile(selectedFile, meta));
+      setVideoCheck(probedCheck);
+      setAutoTranscode(probedCheck.recommendTranscode);
       setIsProbingVideo(false);
     });
     return () => {
@@ -187,15 +197,52 @@ export const RushAuthModal: React.FC = () => {
       let thumbnails: string[] = [];
 
       if (selectedFile) {
+        setUploadStage('upload');
+        setUploadStageLabel('クラウドサーバーへ映像をアップロード中...');
         setUploadProgress(0);
-        // サムネイルは手元のファイルから作る (クラウド上の動画からは CORS で作れない)
-        const [video, thumbs] = await Promise.all([
-          uploadRushVideoToStorage(selectedFile, newRoomId, (pct) => setUploadProgress(pct)),
-          generateThumbnailsFromFile(selectedFile),
-        ]);
-        uploaded = video;
-        thumbnails = thumbs;
+
+        if (autoTranscode) {
+          // ProRes .mov 等はブラウザでサムネイル生成せずアップロードに専念させ、
+          // サーバー側で HD MP4 (H.264) 変換とサムネイル抽出をまとめて行う
+          const rawUploaded = await uploadRushVideoToStorage(selectedFile, newRoomId, (pct) =>
+            setUploadProgress(pct)
+          );
+          uploaded = rawUploaded;
+
+          setUploadStage('transcode');
+          setUploadStageLabel('サーバーで配信用 HD MP4 (H.264) へ変換を準備中...');
+          setUploadProgress(0);
+
+          const jobId = `tc_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+          const stopJobWatch = subscribeRushTranscodeJob(jobId, (job) => {
+            if (job.stage) setUploadStageLabel(job.stage);
+            if (typeof job.progress === 'number') setUploadProgress(job.progress);
+          });
+          try {
+            const transcoded = await transcodeRushVideo({
+              roomId: newRoomId,
+              sourcePath: rawUploaded.path,
+              originalName: selectedFile.name,
+              jobId,
+            });
+            uploaded = { path: transcoded.path, name: transcoded.name };
+            thumbnails = transcoded.thumbnails;
+          } finally {
+            stopJobWatch();
+          }
+        } else {
+          // サムネイルは手元のファイルから作る (クラウド上の動画からは CORS で作れない)
+          const [video, thumbs] = await Promise.all([
+            uploadRushVideoToStorage(selectedFile, newRoomId, (pct) => setUploadProgress(pct)),
+            generateThumbnailsFromFile(selectedFile),
+          ]);
+          uploaded = video;
+          thumbnails = thumbs;
+        }
       }
+
+      setUploadStage('finalize');
+      setUploadStageLabel('配信ルームを登録中...');
 
       // Firestore にルーム情報を登録
       const accessKey = await createRushRoomInDB({
@@ -234,6 +281,8 @@ export const RushAuthModal: React.FC = () => {
     } finally {
       setIsUploading(false);
       setUploadProgress(0);
+      setUploadStage('upload');
+      setUploadStageLabel('');
     }
   };
 
@@ -526,7 +575,7 @@ export const RushAuthModal: React.FC = () => {
                   <div className="relative border-2 border-dashed border-white/20 rounded-lg p-4 bg-slate-950/40 text-center hover:border-amber-400/50 transition-colors cursor-pointer">
                     <input
                       type="file"
-                      accept="video/*,.mp4,.mov,.webm"
+                      accept="video/*,.mp4,.mov,.webm,.m4v,.mkv,.avi,.mxf"
                       onClick={(e) => {
                         // 同じファイルを選び直しても onChange が必ず発火するようにクリアする
                         e.currentTarget.value = '';
@@ -555,10 +604,37 @@ export const RushAuthModal: React.FC = () => {
                     ) : (
                       <div>
                         <p className="text-slate-300 font-medium">映像ファイルを選択またはドラッグ＆ドロップ</p>
-                        <p className="text-[10px] text-slate-500 mt-0.5">推奨: MP4 (H.264 + AAC / 2GB未満 / 5〜10Mbps)</p>
+                        <p className="text-[10px] text-slate-500 mt-0.5">
+                          MP4 / ProRes MOV / WebM 対応（最大 5GB・MOV 等は自動で配信用 HD MP4 へ変換）
+                        </p>
                       </div>
                     )}
                   </div>
+
+                  {selectedFile && !videoCheck?.blockingError && (
+                    <label className="mt-2 flex items-start gap-2 p-2.5 rounded-lg bg-slate-950/70 border border-white/10 cursor-pointer hover:border-amber-400/40 transition-colors">
+                      <input
+                        type="checkbox"
+                        checked={autoTranscode}
+                        onChange={(e) => setAutoTranscode(e.target.checked)}
+                        disabled={isUploading}
+                        className="mt-0.5 accent-amber-400"
+                      />
+                      <div className="text-[11px] leading-relaxed">
+                        <span className="font-bold text-slate-200">
+                          配信用 HD MP4 (H.264 / 1080p) へサーバー自動変換する
+                        </span>
+                        {videoCheck?.recommendTranscode && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold">
+                            推奨
+                          </span>
+                        )}
+                        <p className="text-[10px] text-slate-400 mt-0.5">
+                          ProRes .mov や高ビットレート映像を全ブラウザ互換の軽量 HD MP4 へ自動変換し、元ファイルは変換後に自動削除します。
+                        </p>
+                      </div>
+                    </label>
+                  )}
 
                   {videoCheck?.blockingError && (
                     <div className="mt-2 p-2.5 rounded-lg bg-red-950/60 border border-red-500/50 text-red-300 text-[11px] leading-relaxed">
@@ -578,19 +654,31 @@ export const RushAuthModal: React.FC = () => {
                   )}
                 </div>
 
-                {/* アップロード進捗表示 */}
+                {/* アップロード・自動変換進捗表示 */}
                 {isUploading && selectedFile && (
                   <div className="p-3 bg-slate-950 border border-amber-500/30 rounded-lg space-y-2">
                     <div className="flex items-center justify-between text-xs font-bold text-amber-300">
-                      <span>クラウドサーバーへ映像をアップロード中...</span>
+                      <span>
+                        {uploadStageLabel ||
+                          (uploadStage === 'transcode'
+                            ? 'サーバーで HD MP4 へ自動変換中...'
+                            : 'クラウドサーバーへ映像をアップロード中...')}
+                      </span>
                       <span>{uploadProgress}%</span>
                     </div>
                     <div className="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
                       <div
-                        className="bg-amber-400 h-full rounded-full transition-all duration-300"
+                        className={`h-full rounded-full transition-all duration-300 ${
+                          uploadStage === 'transcode' ? 'bg-sky-400' : 'bg-amber-400'
+                        }`}
                         style={{ width: `${uploadProgress}%` }}
                       />
                     </div>
+                    {uploadStage === 'transcode' && (
+                      <p className="text-[10px] text-slate-400">
+                        大容量ファイルの場合、変換に数分かかることがあります。この画面を閉じずにお待ちください。
+                      </p>
+                    )}
                   </div>
                 )}
 
@@ -604,9 +692,15 @@ export const RushAuthModal: React.FC = () => {
                     <span>
                       {isUploading
                         ? selectedFile
-                          ? `アップロード中 (${uploadProgress}%)`
+                          ? uploadStage === 'transcode'
+                            ? `HD MP4 変換中 (${uploadProgress}%)`
+                            : uploadStage === 'finalize'
+                              ? 'ルーム作成中...'
+                              : `アップロード中 (${uploadProgress}%)`
                           : '作成中...'
-                        : '配信ルームを作成して開始'}
+                        : autoTranscode && selectedFile
+                          ? 'アップロードして HD MP4 変換＆作成'
+                          : '配信ルームを作成して開始'}
                     </span>
                   </button>
                 </div>

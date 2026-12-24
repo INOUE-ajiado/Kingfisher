@@ -21,6 +21,7 @@ export const SHARE_ATTEMPTS = 'rushShareAttempts';
 export const VIEWERS = 'viewers';
 export const ROOMS = 'rushRooms';
 export const ACCESS = 'access';
+export const TRANSCODE_JOBS = 'rushTranscodeJobs';
 
 /** 署名付き URL の寿命。短くすると取り消しは速くなるが、再生中の差し替えが増える */
 export const SIGNED_URL_TTL_MS = 30 * 60 * 1000;

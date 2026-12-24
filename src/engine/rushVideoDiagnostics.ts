@@ -1,13 +1,13 @@
 /**
  * ラッシュ動画の事前チェックと再生エラー診断。
  *
- * - storage.rules の 2GB 制限をアップロード前に検知する
- * - ブラウザ互換性の低い形式 (.mov / ProRes / HEVC 等) や高ビットレートを事前に警告する
+ * - storage.rules の 5GB 制限をアップロード前に検知する
+ * - .mov / ProRes / HEVC / 高ビットレート等を検出し、サーバー自動 HD MP4 変換の対象を判定する
  * - <video> の MediaError を分かりやすい日本語メッセージへ変換する
  */
 
-/** storage.rules と同じ上限 (2GB 未満) */
-export const MAX_RUSH_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
+/** storage.rules と同じ上限 (5GB まで) */
+export const MAX_RUSH_VIDEO_BYTES = 5 * 1024 * 1024 * 1024;
 /** 社外回線などでバッファリングが起きやすくなるビットレート目安 (15 Mbps) */
 export const HIGH_BITRATE_WARN_BPS = 15_000_000;
 
@@ -26,6 +26,10 @@ export interface RushVideoCheckResult {
   warnings: string[];
   /** 推定ビットレート (bps)。duration 不明なら null */
   estimatedBitrateBps: number | null;
+  /** サーバー側で配信用 HD MP4 (H.264) へ自動変換することを推奨するか */
+  recommendTranscode: boolean;
+  /** 自動変換を推奨する理由 (不要なら null) */
+  transcodeReason: string | null;
 }
 
 const RISKY_CONTAINERS = new Set(['mov', 'mkv', 'avi', 'mxf', 'wmv', 'flv']);
@@ -43,23 +47,26 @@ export function validateRushVideoFile(
   metadata?: RushVideoProbeMetadata
 ): RushVideoCheckResult {
   const warnings: string[] = [];
+  const transcodeReasons: string[] = [];
   let blockingError: string | null = null;
 
-  if (file.size >= MAX_RUSH_VIDEO_BYTES) {
-    blockingError = `ファイルサイズが 2GB の上限を超えています（現在 ${formatBytes(file.size)}）。MP4（H.264）等で 2GB 未満に書き出してください。`;
+  if (file.size > MAX_RUSH_VIDEO_BYTES) {
+    blockingError = `ファイルサイズが 5GB の上限を超えています（現在 ${formatBytes(file.size)}）。5GB 以下にしてアップロードしてください。`;
   }
 
   const ext = file.name.toLowerCase().split('.').pop() || '';
   if (RISKY_CONTAINERS.has(ext)) {
+    transcodeReasons.push(`.${ext} 形式 (ProRes / HEVC 等の互換性確保)`);
     warnings.push(
-      `.${ext} 形式は Windows / Chrome 等で再生できない場合があります（特に ProRes / HEVC）。全環境で確実に再生するには MP4（H.264 + AAC）を推奨します。`
+      `.${ext} 形式（ProRes / HEVC 等を含む）はそのままでは Windows / Chrome で再生できない場合があります。「自動 HD MP4 変換」をオンにすると全環境で再生できる形式へ自動変換されます。`
     );
   }
 
   if (metadata) {
     if (metadata.playable === false || (metadata.width === 0 && metadata.height === 0)) {
+      transcodeReasons.push('このブラウザで直接再生できないコーデック');
       warnings.push(
-        'このブラウザでは映像トラックを再生できませんでした（ProRes / HEVC 等の非対応コーデックの可能性があります）。MP4（H.264）への変換を強く推奨します。'
+        'このブラウザでは映像トラックを直接再生できませんでした（ProRes / HEVC 等の可能性があります）。「自動 HD MP4 変換」をオンのままアップロードしてください。'
       );
     }
   }
@@ -69,13 +76,21 @@ export function validateRushVideoFile(
     estimatedBitrateBps = (file.size * 8) / metadata.duration;
     if (estimatedBitrateBps > HIGH_BITRATE_WARN_BPS) {
       const mbps = (estimatedBitrateBps / 1_000_000).toFixed(1);
+      transcodeReasons.push(`高ビットレート (約 ${mbps} Mbps)`);
       warnings.push(
-        `ビットレートが高めです（約 ${mbps} Mbps）。回線が細い視聴者側で読み込み待ちが起きやすいため、5〜10 Mbps 程度での書き出しを推奨します。`
+        `ビットレートが高めです（約 ${mbps} Mbps）。「自動 HD MP4 変換」を使うと配信向けの 8〜10 Mbps 程度へ最適化され、社外回線でも途切れにくくなります。`
       );
     }
   }
 
-  return { blockingError, warnings, estimatedBitrateBps };
+  const recommendTranscode = transcodeReasons.length > 0;
+  return {
+    blockingError,
+    warnings,
+    estimatedBitrateBps,
+    recommendTranscode,
+    transcodeReason: recommendTranscode ? transcodeReasons.join(' / ') : null,
+  };
 }
 
 /** 手元の動画ファイルをブラウザで軽く検査し、解像度・尺・再生可否を得る */

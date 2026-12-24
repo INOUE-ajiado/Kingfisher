@@ -1,5 +1,5 @@
 import { getStorage } from 'firebase-admin/storage';
-import { db, SHARE_ATTEMPTS, SHARE_SECRETS, SHARES } from './lib';
+import { db, SHARE_ATTEMPTS, SHARE_SECRETS, SHARES, TRANSCODE_JOBS } from './lib';
 import { decideSweep } from './sweepRules';
 
 /**
@@ -64,6 +64,15 @@ export async function collectReferencedVideoPaths(now: number = Date.now()): Pro
   const attempts = await db.collection(SHARE_ATTEMPTS).get();
   for (const doc of attempts.docs) {
     if (!existingShareIds.has(doc.id)) {
+      await doc.ref.delete().catch(() => undefined);
+    }
+  }
+
+  // 24 時間以上前の変換ジョブ進捗ドキュメントを片づける
+  const jobs = await db.collection(TRANSCODE_JOBS).get();
+  for (const doc of jobs.docs) {
+    const updatedAt = Number(doc.data()?.updatedAt ?? doc.data()?.createdAt ?? 0);
+    if (!updatedAt || now - updatedAt > DEFAULT_MIN_AGE_MS) {
       await doc.ref.delete().catch(() => undefined);
     }
   }

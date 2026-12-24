@@ -15,7 +15,7 @@ service firebase.storage {
 
     match /rushVideos/{roomId}/{fileName} {
       allow create: if isStaff()
-        && request.resource.size < 2 * 1024 * 1024 * 1024
+        && request.resource.size <= 5 * 1024 * 1024 * 1024
         && request.resource.contentType.matches('video/.*');
       // getDownloadURL がメタデータの読み取りを要する
       allow get: if isStaff();
