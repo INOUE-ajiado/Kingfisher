@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, createWriteStream } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { getStorage } from 'firebase-admin/storage';
 import { HttpsError } from 'firebase-functions/v2/https';
 import ffmpegStaticImport from 'ffmpeg-static';
@@ -12,9 +13,11 @@ import { db, TRANSCODE_JOBS } from './lib';
 /**
  * ラッシュ用動画のサーバー側自動 HD MP4 (H.264 + AAC / faststart) 変換。
  *
- * - 最大 5GB の ProRes .mov 等を /tmp に丸ごと落とさず、GCS 署名付き URL から
- *   FFmpeg が直接 HTTP Range ストリーミング読み込みする (tmpfs 圧迫を防ぐ)
- * - 出力は全ブラウザ互換の H.264 (yuv420p / Rec.709 / 最大1080p / 最大10Mbps / 2秒キーフレーム / faststart)
+ * - ⚠️ ffmpeg-static の Linux 静的バイナリは glibc 静的リンクのため、https:// URL を直接開くと
+ *   getaddrinfo() / libnss_dns 経由で SIGSEGV (signal 11) クラッシュする。
+ *   そのため Node.js の GCS SDK (createReadStream) で一度 /tmp へ安全にダウンロードしてから
+ *   ローカルファイルとして FFmpeg へ渡す (16GiB インスタンスで最大 5GB 入力にも対応)。
+ * - 出力は全ブラウザ互換の H.264 (yuv420p / Rec.709 / 最大1080p / 最大8Mbps / 2秒キーフレーム / faststart)
  * - 変換後の MP4 からタイムライン用サムネイル (最大14枚) も生成する
  * - 変換済み MP4 をトークンなし (封印済み) で保存後、元の巨大な生ファイルを削除する
  */
@@ -29,8 +32,6 @@ export interface TranscodeResult {
 const THUMB_COUNT = 14;
 const THUMB_WIDTH = 120;
 const THUMB_HEIGHT = 68;
-/** 署名付き入力 URL の寿命 (長尺 5GB 変換でも切れないよう 2 時間) */
-const INPUT_SIGNED_URL_TTL_MS = 2 * 60 * 60 * 1000;
 
 /** 元のファイル名から安全なベース名と配信用 MP4 名を作る */
 export function buildTranscodedFileNames(sourcePath: string, originalName?: string): {
@@ -84,7 +85,7 @@ async function writeJobProgress(
 
 function runFfmpegTranscode(params: {
   bin: string;
-  inputUrl: string;
+  inputPath: string;
   outputPath: string;
   onProgress: (pct: number) => void;
 }): Promise<{ durationSec: number | null }> {
@@ -94,16 +95,8 @@ function runFfmpegTranscode(params: {
       '-hide_banner',
       '-loglevel',
       'info',
-      '-reconnect',
-      '1',
-      '-reconnect_streamed',
-      '1',
-      '-reconnect_delay_max',
-      '5',
-      '-rw_timeout',
-      '60000000',
       '-i',
-      params.inputUrl,
+      params.inputPath,
       // ProRes のタイムコードトラック (tmcd) 等を除外し、映像1本＋音声(あれば1本)のみを採用
       '-map',
       '0:v:0',
@@ -141,6 +134,8 @@ function runFfmpegTranscode(params: {
       '192k',
       '-ac',
       '2',
+      '-ar',
+      '48000',
       '-movflags',
       '+faststart',
       '-progress',
@@ -167,7 +162,7 @@ function runFfmpegTranscode(params: {
     proc.stdout.on('data', (chunk: string) => {
       const outSec = parseProgressSeconds(chunk);
       if (outSec !== null && durationSec && durationSec > 0) {
-        const pct = Math.min(92, Math.max(1, Math.round((outSec / durationSec) * 92)));
+        const pct = Math.min(92, Math.max(10, 10 + Math.round((outSec / durationSec) * 82)));
         if (pct > lastPct) {
           lastPct = pct;
           params.onProgress(pct);
@@ -176,12 +171,13 @@ function runFfmpegTranscode(params: {
     });
 
     proc.on('error', (err) => reject(err));
-    proc.on('close', (code) => {
+    proc.on('close', (code, signal) => {
       if (code === 0) {
         resolve({ durationSec });
       } else {
         const detail = stderrTail.join('').slice(-600).trim();
-        reject(new Error(`FFmpeg exited with code ${code}: ${detail}`));
+        const sigPart = signal ? ` (signal ${signal})` : '';
+        reject(new Error(`FFmpeg exited with code ${code}${sigPart}: ${detail}`));
       }
     });
   });
@@ -199,6 +195,7 @@ async function extractThumbnailsFromMp4(
   const pattern = path.join(workDir, 'thumb_%02d.jpg');
 
   await new Promise<void>((resolve) => {
+    const inputFlags = safeDuration >= 30 ? ['-skip_frame', 'nokey', '-i', mp4Path] : ['-i', mp4Path];
     const proc = spawn(
       bin,
       [
@@ -206,8 +203,7 @@ async function extractThumbnailsFromMp4(
         '-hide_banner',
         '-loglevel',
         'error',
-        '-i',
-        mp4Path,
+        ...inputFlags,
         '-vf',
         `fps=1/${interval.toFixed(4)},scale=${THUMB_WIDTH}:${THUMB_HEIGHT}:force_original_aspect_ratio=increase,crop=${THUMB_WIDTH}:${THUMB_HEIGHT}`,
         '-frames:v',
@@ -293,35 +289,63 @@ export async function transcodeRushVideoFile(params: {
   }
 
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rush_tc_'));
+  const extMatch = /\.([a-zA-Z0-9]{1,8})$/.exec(originalName || sourcePath);
+  const safeExt = extMatch ? `.${extMatch[1].toLowerCase()}` : '.mov';
+  const localIn = path.join(workDir, `input${safeExt}`);
   const localOut = path.join(workDir, 'output_hd.mp4');
   const startedAt = Date.now();
   let lastReportAt = 0;
 
   try {
-    console.log('transcodeRushVideo start:', { roomId, sourcePath, originalName, jobId });
+    const [sourceMeta] = await sourceFile.getMetadata();
+    const sourceBytes = Number(sourceMeta.size || 0);
+    const sourceMB = Math.round((sourceBytes / (1024 * 1024)) * 10) / 10;
+    console.log('transcodeRushVideo start:', { roomId, sourcePath, originalName, jobId, sourceMB });
+
     await writeJobProgress(jobId, {
       roomId,
       status: 'preparing',
-      stage: '変換を準備中...',
-      progress: 0,
+      stage: '変換元ファイルをサーバーへ読み込み中...',
+      progress: 1,
       createdAt: Date.now(),
     });
 
-    const [inputUrl] = await sourceFile.getSignedUrl({
-      version: 'v4',
-      action: 'read',
-      expires: Date.now() + INPUT_SIGNED_URL_TTL_MS,
+    let downloadedBytes = 0;
+    let lastDlReportAt = 0;
+    const readStream = sourceFile.createReadStream();
+    readStream.on('data', (chunk: Buffer) => {
+      downloadedBytes += chunk.length;
+      if (sourceBytes > 0) {
+        const now = Date.now();
+        if (now - lastDlReportAt >= 1500) {
+          lastDlReportAt = now;
+          const dlPct = Math.min(100, Math.round((downloadedBytes / sourceBytes) * 100));
+          const mappedPct = Math.min(9, Math.max(1, Math.round((dlPct / 100) * 9)));
+          void writeJobProgress(jobId, {
+            status: 'preparing',
+            stage: `変換元ファイルをサーバーへ読み込み中... (${dlPct}%)`,
+            progress: mappedPct,
+          });
+        }
+      }
+    });
+    await pipeline(readStream, createWriteStream(localIn));
+    console.log('transcodeRushVideo downloaded:', {
+      roomId,
+      jobId,
+      sourceMB,
+      elapsedSec: Math.round((Date.now() - startedAt) / 1000),
     });
 
     await writeJobProgress(jobId, {
       status: 'transcoding',
       stage: 'HD MP4 (H.264) へ変換中...',
-      progress: 1,
+      progress: 10,
     });
 
     const { durationSec } = await runFfmpegTranscode({
       bin: ffmpegBin,
-      inputUrl,
+      inputPath: localIn,
       outputPath: localOut,
       onProgress: (pct) => {
         const now = Date.now();
@@ -335,6 +359,9 @@ export async function transcodeRushVideoFile(params: {
         }
       },
     });
+
+    // 変換完了後すぐに入力ファイルを削除し、/tmp メモリを解放する
+    await fs.rm(localIn, { force: true }).catch(() => undefined);
 
     const stat = await fs.stat(localOut);
     if (stat.size <= 0) {
@@ -363,9 +390,16 @@ export async function transcodeRushVideoFile(params: {
       metadata: {
         contentType: 'video/mp4',
         cacheControl: 'private, max-age=3600',
-        metadata: { firebaseStorageDownloadTokens: null },
       },
     });
+    const uploadedFile = bucket.file(outputPath);
+    const [uploadedMeta] = await uploadedFile.getMetadata();
+    if (uploadedMeta.metadata?.firebaseStorageDownloadTokens) {
+      await uploadedFile.setMetadata({
+        cacheControl: 'private, max-age=3600',
+        metadata: { firebaseStorageDownloadTokens: null },
+      });
+    }
 
     // 変換済みファイルが安全に保存できたので、元の巨大な .mov 等を削除する
     await sourceFile.delete().catch((err) => {

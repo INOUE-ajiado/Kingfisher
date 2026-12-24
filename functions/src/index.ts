@@ -128,11 +128,11 @@ export const sealRushVideo = onCall(async (request) => {
 export const transcodeRushVideo = onCall(
   {
     region: 'asia-northeast1',
-    memory: '8GiB',
+    memory: '16GiB',
     cpu: 4,
     timeoutSeconds: 1800,
     concurrency: 1,
-    maxInstances: 5,
+    maxInstances: 3,
   },
   async (request) => {
     requireStaff(request);

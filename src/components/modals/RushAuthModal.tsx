@@ -73,6 +73,7 @@ export const RushAuthModal: React.FC = () => {
   const [videoMeta, setVideoMeta] = useState<RushVideoProbeMetadata | null>(null);
   const [videoCheck, setVideoCheck] = useState<RushVideoCheckResult | null>(null);
   const [autoTranscode, setAutoTranscode] = useState(false);
+  const userTouchedAutoTranscodeRef = useRef(false);
   const [isProbingVideo, setIsProbingVideo] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [isUploading, setIsUploading] = useState(false);
@@ -134,6 +135,7 @@ export const RushAuthModal: React.FC = () => {
 
   // 選択された動画ファイルのサイズ・形式・解像度・ビットレートを事前チェック
   useEffect(() => {
+    userTouchedAutoTranscodeRef.current = false;
     if (!selectedFile) {
       setVideoMeta(null);
       setVideoCheck(null);
@@ -152,7 +154,9 @@ export const RushAuthModal: React.FC = () => {
       const probedCheck = validateRushVideoFile(selectedFile, meta);
       setVideoMeta(meta);
       setVideoCheck(probedCheck);
-      setAutoTranscode(probedCheck.recommendTranscode);
+      if (!userTouchedAutoTranscodeRef.current) {
+        setAutoTranscode(probedCheck.recommendTranscode);
+      }
       setIsProbingVideo(false);
     });
     return () => {
@@ -704,7 +708,10 @@ export const RushAuthModal: React.FC = () => {
                       <input
                         type="checkbox"
                         checked={autoTranscode}
-                        onChange={(e) => setAutoTranscode(e.target.checked)}
+                        onChange={(e) => {
+                          userTouchedAutoTranscodeRef.current = true;
+                          setAutoTranscode(e.target.checked);
+                        }}
                         disabled={isUploading}
                         className="mt-0.5 accent-amber-400"
                       />
